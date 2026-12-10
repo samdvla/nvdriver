@@ -192,7 +192,7 @@ pub struct ScopeProbe {
     pub fuse_subp0: u32,
 }
 
-/// True only for a traced board shape: GP104, `10de:1b82` or `10de:1b80` (`board_for`), RAM strap 0, 4 FBPs, no
+/// True only for a traced board shape: GP104, `10de:1b82`, `10de:1b80` or `10de:1bb0` (`board_for`), RAM strap 0, 4 FBPs, no
 /// subpartition fused off (run31 trace lines 49, 109929, 109956, 113361).
 pub fn gp104_gddr5_scope(probe: &ScopeProbe) -> bool {
     let chip = (probe.boot0 >> 20) & 0x1ff;
@@ -1158,7 +1158,7 @@ impl Board {
     }
 }
 
-pub const BOARDS: [Board; 2] = [
+pub const BOARDS: [Board; 3] = [
     Board {
         pci_id: PCI_ID_GTX_1070_TI,
         gddr5x: false,
@@ -1174,6 +1174,14 @@ pub const BOARDS: [Board; 2] = [
         up: &UP_P8_TO_P0_GTX_1080,
         down: &DOWN_P0_TO_P8_GTX_1080,
         cold_up: Some(&UP_COLD_P8_TO_P0_GTX_1080),
+    },
+    Board {
+        pci_id: PCI_ID_QUADRO_P5000,
+        gddr5x: true,
+        mclk_p0_khz: MCLK_P0_KHZ_QUADRO_P5000,
+        up: &UP_P8_TO_P0_QUADRO_P5000,
+        down: &DOWN_P0_TO_P8_QUADRO_P5000,
+        cold_up: None,
     },
 ];
 
@@ -1573,6 +1581,236 @@ pub const SEQ_1080_COLD_P8_TO_P0: [u32; 283] = [
     0x15511554, 0x00020016, 0x00000000,
 ];
 
+// ---------------------------------------------------------------------------------------------
+// Quadro P5000 (GP104GL A1, GDDR5X 16 GiB, 10de:1bb0) P8 (405 MHz) <-> P0 (4513 MHz).
+//
+// Evidence class: **original-driver mmiotrace observation**, owner-approved capture
+// (2026-12-10, Quadro P5000 `10de:1bb0`, VBIOS 86.04.69.00.20, NVIDIA 580.173.02 inside a
+// QEMU/KVM guest with the card passed through; `p5000-stock-cold-warm`: a cold load after a bus
+// reset, then a warm reload, each with nvidia-smi, a CUDA load and ~46 s idle). No NVIDIA binary
+// or firmware was disassembled. Extracted by `gen_p5000_mclk.py` (kept with the capture, not in
+// this repository) with the GTX 1080 method: the stock driver wrote each script through BAR3 at
+// offset 0x210f60, and the headless rule is the one above (drop the PDISP vblank preamble before
+// `FB_STOP(1)`, every opcode `0x34`, and the `0x62c000` display write).
+//
+// What the trace shows for this board:
+// - Every stock RmInitAdapter (5 of 5) retrains at P8 and then switches P8 -> P0 in ONE PLL step
+//   (REFMPLL `0x132024 = 0x00063a01`, SDM `0x132034 = 0x0c3a1000`, 265.5 MHz; DRAMPLL
+//   `0x132004 = 0x00011101` x17 is kept from the stock load and not rewritten = 4513.5 MHz).
+//   The host steps around the scripts are the same in all five cycles.
+// - Down: in both idle phases the stock driver went P0 -> P5 -> P8 (as traced on the GTX 1080);
+//   `0x137270` was `0x87100006` during both scripts and went back to `0x87100003` at unload.
+// - The `0x9a04xx` SAFE / P0 / P5 sets are the GP102 ones; the per-FBP `0x900050` speed field is
+//   the GDDR5X `0x44` / `0x50` one. P8 entry state read by the stock driver: `0x132000 =
+//   0x98010002`, `0x132024 = 0x00043b01` (`P8_ENTRY_*`). Strap `0x101000 = 0x00400080`, 4 FBPs,
+//   `0x21c00 = 0`, `0x9a0590` = `0x0b000f08` at P8 and `0x0b020f08` at P0.
+// - Every script keeps the live `PAD_CAL_REGS` lower halves (all 20 uploads: lower 16 bits equal
+//   to the value read just before; upper 16 bits `0x3333` at P0, `0x5555` at P5/P8).
+// - Every instance of each script agrees word for word outside those lower halves (P8 retrain
+//   and P8 -> P0: 5 uploads each, P0 -> P5 and P5 -> P8: 2 each, cold and warm cycles).
+// - No cold path: the traced cold load ran the stock driver's own devinit on an un-POSTed card,
+//   which nvidia_rs does not do for this board, so a card not left at P8 by the stock driver is
+//   refused (note 0x4c470243 = 1) and keeps its boot memory clock.
+// ---------------------------------------------------------------------------------------------
+
+pub const PCI_ID_QUADRO_P5000: u32 = 0x1bb0_10de;
+/// `mclk_khz(2, 0x00063a01, 0x0c3a1000, 0x00011101)`; stock nvidia-smi reports 4513 MHz.
+pub const MCLK_P0_KHZ_QUADRO_P5000: u32 = 4_513_500;
+
+/// P8 -> P0 on the Quadro P5000: P8 retrain, then one PLL step. P5000 trace, warm load, lines
+/// 4070674-4078930 (same steps at 1862634-1870843, 2938576-2946820, 5042649-5050906 and
+/// 6119559-6127820).
+pub const UP_P8_TO_P0_QUADRO_P5000: [Step; 17] = [
+    Step::Fbpa050(false),
+    Step::Write(0x0013_7270, 0x8710_0006),
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    W137300,
+    Step::SeqPad(&SEQ_P5000_P8_RETRAIN, 0x61),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    Step::Fbpa050(false),
+    Step::Fbpa050(false),
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    Step::Write(0x0013_2000, 0x9801_0000),
+    W137300,
+    Step::SeqPad(&SEQ_P5000_P8_TO_P0, 0x62),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_P0_GTX_1080),
+    Step::Write(0x0013_7270, 0x8710_0003),
+    Step::Fbpa050(true),
+];
+
+/// P0 -> P5 -> P8 on the Quadro P5000. P5000 trace, warm idle: `0x137270` at line 6288411,
+/// P0 -> P5 6293633-6295156, P5 -> P8 6299990-6301956, `0x137270` at unload 6340466 (cold idle:
+/// 3107478, 3112728-3121181, 3159871). The stock driver reads the training status after the
+/// SAFE write that follows each down script, and the steps keep that order.
+pub const DOWN_P0_TO_P8_QUADRO_P5000: [Step; 18] = [
+    Step::Write(0x0013_7270, 0x8710_0006),
+    Step::Fbpa050(false),
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    W137300,
+    Step::SeqPad(&SEQ_P5000_P0_TO_P5, 0x63),
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_P5_GTX_1080),
+    Step::Fbpa050(true),
+    Step::Fbpa050(false),
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    W137300,
+    Step::SeqPad(&SEQ_P5000_P5_TO_P8, 0x64),
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_SAFE_GTX_1080),
+    Step::Fbpa050(false),
+    Step::Write(0x0013_7270, 0x8710_0003),
+];
+
+/// Headless Quadro P5000 `SEQ_P5000_P8_RETRAIN`: P8 (405 MHz) retrain ahead of the P8 -> P0 switch.
+///
+/// Evidence class: original-driver mmiotrace observation (P5000 stock 580.173.02
+/// trace, warm_smi, 0x137300 at line 4071751, script uploaded at 4071955; identical outside the
+/// live `PAD_CAL_REGS` lower halves in the other 4 upload(s) at 1863712, 2939654, 5043727, 6120637).
+pub const SEQ_P5000_P8_RETRAIN: [u32; 148] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00090021, 0x009a0200, 0x02cf9002, 0x009a0910, 0x080c0000,
+    0x009a0914, 0x080c0000, 0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310,
+    0x00000001, 0x0002002e, 0x000003e8, 0x000b0021, 0x009a0200, 0x82cf9002, 0x009a0314, 0x00000001,
+    0x009a0200, 0x02cf9002, 0x009a0090, 0x00000061, 0x009a0090, 0xc000007f, 0x0002002e, 0x000003e8,
+    0x00290021, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000, 0x009a0824, 0x00838fe7, 0x009a1f38,
+    0x00010000, 0x009a1f34, 0x00010000, 0x009a0d34, 0x00000000, 0x009a0824, 0x808b8fe7, 0x009a0824,
+    0x00878fe7, 0x001373f4, 0x00011111, 0x001373f4, 0x00011110, 0x001373f4, 0x00011100, 0x001373f4,
+    0x00011110, 0x001373ec, 0x00010000, 0x001373f4, 0x00011111, 0x001373f4, 0x00001111, 0x009a065c,
+    0x00000000, 0x009a0698, 0x06060606, 0x009a069c, 0x06060606, 0x009a0694, 0x060c060c, 0x009a0824,
+    0x00808fe7, 0x00020013, 0x0000012c, 0x00070021, 0x009a08e0, 0x00000000, 0x009a0b14, 0x5555213c,
+    0x009a0090, 0x4000007e, 0x0002002e, 0x000007d0, 0x00090021, 0x009a0314, 0x00000001, 0x009a0310,
+    0x00000001, 0x009a0210, 0x80000000, 0x009a0300, 0x00000025, 0x0002002e, 0x000003e8, 0x00070021,
+    0x009a0200, 0x82cf9002, 0x009a0318, 0x00000001, 0x009a0200, 0x02cf9002, 0x0002002e, 0x000003e8,
+    0x00090021, 0x009a0978, 0x88fa3e0f, 0x009a0830, 0x00271091, 0x009a0910, 0x880a0000, 0x009a0914,
+    0x880a0000, 0x00020000, 0x00000000, 0x00020001, 0x00900974, 0x00030015, 0x0000000f, 0x0007a120,
+    0x00020001, 0x00904974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00908974, 0x00030015,
+    0x0000000f, 0x0007a120, 0x00020001, 0x0090c974, 0x00030015, 0x0000000f, 0x0007a120, 0x00050021,
+    0x009a0830, 0x01271091, 0x009a0830, 0x00271091, 0x00030020, 0x00000000, 0x00000000, 0x00030021,
+    0x009a0200, 0x02cf9802, 0x00020016, 0x00000000,
+];
+
+/// Headless Quadro P5000 `SEQ_P5000_P8_TO_P0`: P8 (405 MHz) -> P0 (4513 MHz), one PLL step.
+///
+/// Evidence class: original-driver mmiotrace observation (P5000 stock 580.173.02
+/// trace, warm_smi, 0x137300 at line 4077908, script uploaded at 4078191; identical outside the
+/// live `PAD_CAL_REGS` lower halves in the other 4 upload(s) at 1869821, 2945798, 5049888, 6126802).
+pub const SEQ_P5000_P8_TO_P0: [u32; 283] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00070021, 0x009a0330, 0x00100024, 0x0000d638, 0x00006000,
+    0x0000d604, 0x00000001, 0x0002002e, 0x00004e20, 0x00090021, 0x009a0200, 0x02cf9002, 0x009a0910,
+    0x080c0000, 0x009a0914, 0x080c0000, 0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021,
+    0x009a0310, 0x00000001, 0x0002002e, 0x000003e8, 0x000b0021, 0x009a0200, 0x82cf9002, 0x009a0314,
+    0x00000001, 0x009a0200, 0x02cf9002, 0x009a0090, 0x00000061, 0x009a0090, 0xc000007f, 0x0002002e,
+    0x000003e8, 0x00270021, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000, 0x009a0824, 0xf7888fe7,
+    0x009a0d40, 0x0001e020, 0x009a0824, 0xf78c8fe7, 0x009a0800, 0x00000000, 0x001373f0, 0x00000003,
+    0x009a0830, 0x00679090, 0x001373f4, 0x00011111, 0x001373f4, 0x00011110, 0x001373f4, 0x00011100,
+    0x00132020, 0x20030000, 0x00137320, 0x00000000, 0x00132030, 0x10001005, 0x00132034, 0x0c3a1000,
+    0x00132024, 0x00063a01, 0x0013202c, 0x00000100, 0x00132028, 0x10080010, 0x00132020, 0x20030001,
+    0x00020000, 0x00020000, 0x00020001, 0x00137390, 0x00030015, 0x00020000, 0x0000fa00, 0x000b0021,
+    0x0013202c, 0x00000300, 0x00132028, 0x10040010, 0x001373f4, 0x00001100, 0x00132000, 0x98010000,
+    0x00132000, 0x98010001, 0x00020000, 0x00000002, 0x00020001, 0x00137390, 0x00030015, 0x00000002,
+    0x0000fa00, 0x001b0021, 0x001373f4, 0x00001110, 0x001373ec, 0x00030000, 0x001373f0, 0x00000002,
+    0x001373f4, 0x00001112, 0x001373f4, 0x00000012, 0x009a0808, 0x48080070, 0x009a0200, 0x02cf1002,
+    0x009a0824, 0xf78c8fe5, 0x009a0808, 0x4aa80070, 0x009a0824, 0xf78c8f85, 0x009a1f38, 0x00010000,
+    0x009a1f34, 0x00010000, 0x009a0d34, 0x00000000, 0x00020013, 0x0000012c, 0x00050021, 0x009a065c,
+    0x00000022, 0x009a0824, 0xf7888f85, 0x00020013, 0x0000012c, 0x003b0021, 0x009a082c, 0x00050000,
+    0x009a0830, 0x0067a090, 0x009a0248, 0x17144444, 0x009a0290, 0x123a7f2f, 0x009a0294, 0x30e50290,
+    0x009a0298, 0x55130700, 0x009a029c, 0x2200294a, 0x009a02a0, 0x6d830032, 0x009a02a4, 0x747270a2,
+    0x009a02a8, 0x51000608, 0x009a02cc, 0x0a053400, 0x009a02e8, 0x00000007, 0x009a0200, 0x02c71003,
+    0x009a0614, 0x60066e77, 0x009a0610, 0x60066e77, 0x00100778, 0x82000666, 0x009a024c, 0x170405ea,
+    0x009a1f30, 0x002c1c03, 0x009a0590, 0x0b020f08, 0x009a08e0, 0x00000011, 0x009a0390, 0x2a80052a,
+    0x009a0508, 0x80000001, 0x009a082c, 0x00058000, 0x009a0b04, 0x33332b4d, 0x009a0b14, 0x3333213c,
+    0x009a0b08, 0x3333952a, 0x009a0b18, 0x33332944, 0x009a08d0, 0x000f000f, 0x009a0090, 0x4000007e,
+    0x0002002e, 0x000007d0, 0x000f0021, 0x009a0314, 0x00000001, 0x009a0310, 0x00000001, 0x009a0210,
+    0x80000000, 0x009a0390, 0x2a80052b, 0x009a0338, 0x00300103, 0x009a0300, 0x00000f5d, 0x009a0354,
+    0x00800620, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0330, 0x001000a4, 0x00020013, 0x000007d0,
+    0x000b0021, 0x009a0340, 0x00500740, 0x009a0348, 0x00700000, 0x009a0200, 0x82c71003, 0x009a0318,
+    0x00000001, 0x009a0200, 0x02c71003, 0x0002002e, 0x000003e8, 0x00070021, 0x009a0978, 0x88fe1e0f,
+    0x009a0910, 0xa40e0000, 0x009a0914, 0xa40e0000, 0x00020000, 0x00000000, 0x00020001, 0x00900974,
+    0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00904974, 0x00030015, 0x0000000f, 0x0007a120,
+    0x00020001, 0x00908974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x0090c974, 0x00030015,
+    0x0000000f, 0x0007a120, 0x0002002e, 0x000003e8, 0x00070021, 0x009a0800, 0x00000004, 0x009a0910,
+    0x250c0000, 0x009a0914, 0x250c0000, 0x00030020, 0x00000000, 0x00000000, 0x00030021, 0x0017e298,
+    0x15511554, 0x00020016, 0x00000000,
+];
+
+/// Headless Quadro P5000 `SEQ_P5000_P0_TO_P5`: P0 (4513 MHz) -> P5 (810 MHz).
+///
+/// Evidence class: original-driver mmiotrace observation (P5000 stock 580.173.02
+/// trace, warm_idle, 0x137300 at line 6293731, script uploaded at 6294011; identical outside the
+/// live `PAD_CAL_REGS` lower halves in the other 1 upload(s) at 3112826).
+pub const SEQ_P5000_P0_TO_P5: [u32; 279] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00070021, 0x009a0910, 0x240c0000, 0x009a0914, 0x240c0000,
+    0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310, 0x00000001, 0x0002002e,
+    0x000003e8, 0x000b0021, 0x009a0200, 0x82c71003, 0x009a0314, 0x00000001, 0x009a0200, 0x02c71003,
+    0x009a0090, 0x00000061, 0x009a0090, 0xc000007f, 0x0002002e, 0x000003e8, 0x00350021, 0x009a0698,
+    0x00000000, 0x009a069c, 0x00000000, 0x009a0824, 0xf78b8f85, 0x009a1f38, 0x00010000, 0x009a1f34,
+    0x00010000, 0x009a0d34, 0x00000000, 0x009a0824, 0xf78b8fe7, 0x009a0d40, 0x0001e000, 0x009a0824,
+    0x00878fe7, 0x009a0808, 0x4aa00070, 0x009a0200, 0x02c79003, 0x009a0830, 0x01672090, 0x009a0830,
+    0x00672090, 0x001373f4, 0x00001112, 0x001373f4, 0x00001110, 0x001373f4, 0x00001100, 0x00132000,
+    0x98030000, 0x00132000, 0x98030002, 0x00132020, 0x20030000, 0x00137320, 0x00000000, 0x00132030,
+    0x10000006, 0x00132034, 0x06671000, 0x00132024, 0x00023b01, 0x0013202c, 0x00000100, 0x00132028,
+    0x10080010, 0x00132020, 0x20030001, 0x00020000, 0x00020000, 0x00020001, 0x00137390, 0x00030015,
+    0x00020000, 0x0000fa00, 0x001f0021, 0x0013202c, 0x00000300, 0x00132028, 0x10040010, 0x001373f4,
+    0x00011100, 0x001373f4, 0x00011110, 0x001373f0, 0x00000001, 0x001373ec, 0x00010000, 0x001373f4,
+    0x00011111, 0x001373f4, 0x00001111, 0x009a0830, 0x00272091, 0x009a065c, 0x00000011, 0x009a0670,
+    0xb4081306, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000, 0x009a0694, 0x060c060c, 0x009a0824,
+    0x00808fe7, 0x00020013, 0x0000012c, 0x0002002e, 0x00002710, 0x003f0021, 0x009a0670, 0x34081306,
+    0x009a0590, 0x0b000f08, 0x009a082c, 0x00158000, 0x009a0830, 0x00271091, 0x009a0248, 0x09144444,
+    0x009a0290, 0x07162d12, 0x009a0294, 0x2411c289, 0x009a0298, 0xaa070411, 0x009a029c, 0x2200194a,
+    0x009a02a0, 0xd3618032, 0x009a02a4, 0xa6b270a2, 0x009a02a8, 0x0100860b, 0x009a02cc, 0x0a023900,
+    0x009a02e8, 0x00000006, 0x009a0200, 0x02cf9002, 0x009a0614, 0x40044e77, 0x009a0610, 0x40044e77,
+    0x009a0808, 0x4aa00050, 0x00100778, 0x82000444, 0x009a024c, 0x090405ea, 0x009a1f30, 0x002c1803,
+    0x009a08e0, 0x00000000, 0x009a0390, 0x0000092a, 0x009a0508, 0x8000000a, 0x009a082c, 0x00150000,
+    0x009a0b04, 0x5555ab4d, 0x009a0b14, 0x555520bc, 0x009a0b08, 0x5555152b, 0x009a0b18, 0x555529c4,
+    0x009a08d0, 0x00330033, 0x009a0090, 0x4000007e, 0x0002002e, 0x000007d0, 0x000f0021, 0x009a0314,
+    0x00000001, 0x009a0310, 0x00000001, 0x009a0210, 0x80000000, 0x009a0390, 0x0000092a, 0x009a0338,
+    0x00300123, 0x009a0300, 0x00000325, 0x009a0354, 0x00800400, 0x0002002e, 0x000003e8, 0x000b0021,
+    0x009a0330, 0x00100030, 0x009a0340, 0x005002c0, 0x009a0348, 0x00700088, 0x0000d638, 0x00003000,
+    0x0000d604, 0x00000001, 0x0002002e, 0x00004e20, 0x00070021, 0x009a0200, 0x82cf9002, 0x009a0318,
+    0x00000001, 0x009a0200, 0x02cf9002, 0x0002002e, 0x000003e8, 0x00090021, 0x009a0978, 0x88fa1e0b,
+    0x009a0830, 0x00271091, 0x009a0910, 0x980a0000, 0x009a0914, 0x980a0000, 0x00020000, 0x00000000,
+    0x00020001, 0x00900974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00904974, 0x00030015,
+    0x0000000f, 0x0007a120, 0x00020001, 0x00908974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001,
+    0x0090c974, 0x00030015, 0x0000000f, 0x0007a120, 0x00090021, 0x009a0830, 0x01271091, 0x009a0830,
+    0x00271091, 0x009a0910, 0x19080000, 0x009a0914, 0x19080000, 0x00030020, 0x00000000, 0x00000000,
+    0x00050021, 0x009a0200, 0x02cf9802, 0x0017e298, 0x00000000, 0x00020016, 0x00000000,
+];
+
+/// Headless Quadro P5000 `SEQ_P5000_P5_TO_P8`: P5 (810 MHz) -> P8 (405 MHz).
+///
+/// Evidence class: original-driver mmiotrace observation (P5000 stock 580.173.02
+/// trace, warm_idle, 0x137300 at line 6300911, script uploaded at 6301143; identical outside the
+/// live `PAD_CAL_REGS` lower halves in the other 1 upload(s) at 3120130).
+pub const SEQ_P5000_P5_TO_P8: [u32; 190] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00090021, 0x009a0200, 0x02cf9002, 0x009a0910, 0x100c0000,
+    0x009a0914, 0x100c0000, 0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310,
+    0x00000001, 0x0002002e, 0x000003e8, 0x000b0021, 0x009a0200, 0x82cf9002, 0x009a0314, 0x00000001,
+    0x009a0200, 0x02cf9002, 0x009a0090, 0x00000061, 0x009a0090, 0xc000007f, 0x0002002e, 0x000003e8,
+    0x00230021, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000, 0x009a0824, 0x00838fe7, 0x009a1f38,
+    0x00010000, 0x009a1f34, 0x00010000, 0x009a0d34, 0x00000000, 0x009a0824, 0x808b8fe7, 0x009a0824,
+    0x00878fe7, 0x001373f4, 0x00011111, 0x001373f4, 0x00011110, 0x001373f4, 0x00011100, 0x00132020,
+    0x20030000, 0x00137320, 0x00000000, 0x00132024, 0x00043b01, 0x0013202c, 0x00000100, 0x00132028,
+    0x10080010, 0x00132020, 0x20030001, 0x00020000, 0x00020000, 0x00020001, 0x00137390, 0x00030015,
+    0x00020000, 0x0000fa00, 0x00170021, 0x0013202c, 0x00000300, 0x00132028, 0x10040010, 0x001373f4,
+    0x00011110, 0x001373ec, 0x00010000, 0x001373f4, 0x00011111, 0x001373f4, 0x00001111, 0x009a065c,
+    0x00000000, 0x009a0698, 0x06060606, 0x009a069c, 0x06060606, 0x009a0694, 0x060c060c, 0x009a0824,
+    0x00808fe7, 0x00020013, 0x0000012c, 0x00150021, 0x009a0248, 0x05144444, 0x009a0290, 0x040c170a,
+    0x009a0294, 0x24110289, 0x009a0298, 0xaa040311, 0x009a02cc, 0x0a013900, 0x009a0808, 0x48000070,
+    0x009a024c, 0x050405ea, 0x009a08e0, 0x00000000, 0x009a0b14, 0x555520bc, 0x009a0090, 0x4000007e,
+    0x0002002e, 0x000007d0, 0x000b0021, 0x009a0314, 0x00000001, 0x009a0310, 0x00000001, 0x009a0210,
+    0x80000000, 0x009a0338, 0x00300023, 0x009a0300, 0x00000025, 0x0002002e, 0x000003e8, 0x00090021,
+    0x009a0340, 0x00500180, 0x009a0200, 0x82cf9002, 0x009a0318, 0x00000001, 0x009a0200, 0x02cf9002,
+    0x0002002e, 0x000003e8, 0x00090021, 0x009a0978, 0x88fa3e0f, 0x009a0830, 0x00271091, 0x009a0910,
+    0x880a0000, 0x009a0914, 0x880a0000, 0x00020000, 0x00000000, 0x00020001, 0x00900974, 0x00030015,
+    0x0000000f, 0x0007a120, 0x00020001, 0x00904974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001,
+    0x00908974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x0090c974, 0x00030015, 0x0000000f,
+    0x0007a120, 0x00050021, 0x009a0830, 0x01271091, 0x009a0830, 0x00271091, 0x00030020, 0x00000000,
+    0x00000000, 0x00030021, 0x009a0200, 0x02cf9802, 0x00020016, 0x00000000,
+];
+
 #[cfg(test)]
 mod gtx1080_tests {
     use super::*;
@@ -1674,5 +1912,204 @@ mod gtx1080_tests {
                 power_on(r)
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod p5000_tests {
+    use super::super::gp10x_mclk_p0::{mclk_khz, SEQ_MAX_WORDS};
+    use super::*;
+
+    const P5000_SCRIPTS: [&[u32]; 4] = [
+        &SEQ_P5000_P8_RETRAIN,
+        &SEQ_P5000_P8_TO_P0,
+        &SEQ_P5000_P0_TO_P5,
+        &SEQ_P5000_P5_TO_P8,
+    ];
+
+    fn writes(words: &[u32]) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let mut out = [(0u32, 0u32); 256];
+        let mut len = 0;
+        let mut i = 0;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            if words[i] & 0xffff == 0x21 {
+                let mut k = i + 1;
+                while k + 1 < i + n {
+                    out[len] = (words[k], words[k + 1]);
+                    len += 1;
+                    k += 2;
+                }
+            }
+            i += n;
+        }
+        (0..len).map(move |j| out[j])
+    }
+
+    fn last_write(words: &[u32], reg: u32) -> Option<u32> {
+        writes(words)
+            .filter(|&(r, _)| r == reg)
+            .map(|(_, v)| v)
+            .last()
+    }
+
+    #[test]
+    fn p5000_board_entry_is_gddr5x_with_its_own_steps() {
+        let b = board_for(PCI_ID_QUADRO_P5000).expect("P5000 board entry");
+        assert!(b.gddr5x);
+        assert_eq!(b.mclk_p0_khz, MCLK_P0_KHZ_QUADRO_P5000);
+        assert!(b.cold_up.is_none());
+        assert_eq!(b.up.len(), UP_P8_TO_P0_QUADRO_P5000.len());
+        assert_eq!(b.down.len(), DOWN_P0_TO_P8_QUADRO_P5000.len());
+        // Traced 0x900050: 0xff1044fd at P8/safe, 0xff1050fd at P0/P5.
+        assert_eq!(b.fbpa_050_rmw(0xff10_50fd, false), 0xff10_44fd);
+        assert_eq!(b.fbpa_050_rmw(0xff10_44ed, true), 0xff10_50ed);
+        // The other GP104 boards keep their own tables.
+        assert_eq!(
+            board_for(PCI_ID_GTX_1080).unwrap().up,
+            &UP_P8_TO_P0_GTX_1080[..]
+        );
+        assert_ne!(b.up, board_for(PCI_ID_GTX_1080).unwrap().up);
+        assert_ne!(b.down, board_for(PCI_ID_GTX_1080).unwrap().down);
+        assert!(board_for(0x1bb1_10de).is_none());
+    }
+
+    #[test]
+    fn p5000_scope_matches_the_traced_board() {
+        // P5000 trace: BOOT0 0x134000a1, strap 0x00400080, 0x22438 = 4, 0x21c00 = 0.
+        let probe = ScopeProbe {
+            boot0: 0x1340_00a1,
+            pci_id: PCI_ID_QUADRO_P5000,
+            strap: 0x0040_0080,
+            fbp_count: 4,
+            fuse_subp0: 0,
+        };
+        assert!(gp104_gddr5_scope(&probe));
+        assert!(!gp104_gddr5_scope(&ScopeProbe {
+            fbp_count: 3,
+            ..probe
+        }));
+        assert!(!gp104_gddr5_scope(&ScopeProbe {
+            fuse_subp0: 2,
+            ..probe
+        }));
+        assert!(!gp104_gddr5_scope(&ScopeProbe {
+            strap: 0xbadf_1100,
+            ..probe
+        }));
+        assert!(!gp104_gddr5_scope(&ScopeProbe {
+            boot0: 0x1320_00a1,
+            ..probe
+        }));
+    }
+
+    #[test]
+    fn p5000_scripts_are_headless_and_fit_the_seq_surface() {
+        for script in P5000_SCRIPTS {
+            let mut i = 0usize;
+            let mut last = 0;
+            while i < script.len() {
+                let n = (script[i] >> 16) as usize;
+                assert!(n != 0 && i + n <= script.len());
+                assert_ne!(script[i] & 0xffff, 0x0034);
+                last = script[i] & 0xffff;
+                i += n;
+            }
+            assert_eq!(last, 0x0016);
+            assert_eq!(&script[..3], &[0x0003_0020, 1, 0]);
+            assert!(script.len() <= SEQ_MAX_WORDS);
+            assert!(writes(script).all(|(r, _)| !(0x0061_0000..0x0064_0000).contains(&r)));
+        }
+    }
+
+    #[test]
+    fn p5000_scripts_program_the_traced_clocks() {
+        // P8 -> P0 in one step: REFMPLL 265.5 MHz, mux to DRAMPLL (x17, kept from the stock load).
+        let up = &SEQ_P5000_P8_TO_P0[..];
+        assert_eq!(last_write(up, 0x0013_2024), Some(0x0006_3a01));
+        assert_eq!(last_write(up, 0x0013_2034), Some(0x0c3a_1000));
+        assert_eq!(last_write(up, 0x0013_73f0), Some(2));
+        assert_eq!(last_write(up, 0x0013_2004), None);
+        assert_eq!(last_write(up, 0x009a_0590), Some(0x0b02_0f08));
+        assert_eq!(
+            mclk_khz(2, 0x0006_3a01, 0x0c3a_1000, 0x0001_1101),
+            Some(MCLK_P0_KHZ_QUADRO_P5000)
+        );
+        // Down: P5 on REFMPLL 810 MHz, then P8 on REFMPLL 405 MHz (the P8 entry value).
+        let p5 = last_write(&SEQ_P5000_P0_TO_P5, 0x0013_2024).unwrap();
+        let p5_sdm = last_write(&SEQ_P5000_P0_TO_P5, 0x0013_2034).unwrap();
+        assert_eq!(mclk_khz(1, p5, p5_sdm, 0), Some(810_000));
+        assert_eq!(
+            last_write(&SEQ_P5000_P5_TO_P8, 0x0013_2024),
+            Some(P8_ENTRY_REFMPLL)
+        );
+        // SDM read by the stock driver before its P8 -> P0 (line 4077975).
+        assert_eq!(mclk_khz(1, P8_ENTRY_REFMPLL, 0x0667_1000, 0), Some(405_000));
+        // The retrain changes no PLL.
+        assert!(
+            writes(&SEQ_P5000_P8_RETRAIN).all(|(r, _)| !(0x0013_2000..0x0013_3000).contains(&r))
+        );
+    }
+
+    #[test]
+    fn p5000_pad_cal_keeps_the_live_lower_half() {
+        // Traced warm_smi: read 0x55552b4d / 0x5555952a / 0x5555213c / 0x55552944 before the
+        // P8 -> P0 upload, which wrote 0x3333 + the same lower halves.
+        let mut s = SEQ_P5000_P8_TO_P0;
+        let live = [0x5555_1234u32, 0x5555_5678, 0x5555_9abc, 0x5555_def0];
+        patch_pad_cal(&mut s, |reg| {
+            PAD_CAL_REGS.iter().position(|&r| r == reg).map(|i| live[i])
+        })
+        .unwrap();
+        assert_eq!(last_write(&s, 0x009a_0b04), Some(0x3333_1234));
+        assert_eq!(last_write(&s, 0x009a_0b08), Some(0x3333_5678));
+        assert_eq!(last_write(&s, 0x009a_0b14), Some(0x3333_9abc));
+        assert_eq!(last_write(&s, 0x009a_0b18), Some(0x3333_def0));
+        // Only the pad-cal words changed.
+        let changed = s
+            .iter()
+            .zip(SEQ_P5000_P8_TO_P0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed <= 4);
+        // Every P5000 script goes through the live patch (no plain `Seq`).
+        for steps in [
+            &UP_P8_TO_P0_QUADRO_P5000[..],
+            &DOWN_P0_TO_P8_QUADRO_P5000[..],
+        ] {
+            assert!(!steps.iter().any(|s| matches!(s, Step::Seq(..))));
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|s| matches!(s, Step::SeqPad(..)))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|s| matches!(s, Step::CheckTraining))
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn p5000_steps_start_and_end_in_the_traced_states() {
+        // Up ends at P0 (P0 0x9a04xx set, high-speed 0x900050); down ends at P8 safe/low speed.
+        assert_eq!(
+            UP_P8_TO_P0_QUADRO_P5000[14],
+            Step::Pairs(&FBPA_04XX_P0_GTX_1080)
+        );
+        assert_eq!(UP_P8_TO_P0_QUADRO_P5000[16], Step::Fbpa050(true));
+        assert_eq!(
+            DOWN_P0_TO_P8_QUADRO_P5000[15],
+            Step::Pairs(&FBPA_04XX_SAFE_GTX_1080)
+        );
+        assert_eq!(DOWN_P0_TO_P8_QUADRO_P5000[16], Step::Fbpa050(false));
+        // The P8 entry guard is the one the stock driver read before every P5000 P8 -> P0.
+        assert!(p8_entry_state_ok(0x9801_0002, 0x0004_3b01, 405_000));
+        assert!(!cold_entry_state_ok(0x9801_0002, 0x0004_3b01, 405_000));
     }
 }

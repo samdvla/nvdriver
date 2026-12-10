@@ -2105,7 +2105,7 @@ pub(crate) fn prepare_runtime_clock(
     // GP104: GTX 1070 Ti (10de:1b82, verified by the #554 author) and GTX 1080 (10de:1b80).
     let board_ids: &[u32] = match chip {
         ChipId::Gp102 => &[0x1b06_10de],
-        // Quadro P5000 (10de:1bb0, GP104GL A1, GDDR5X): core boost only; no MCLK scripts yet.
+        // Quadro P5000 (10de:1bb0, GP104GL A1, GDDR5X); its MCLK tables are in `gp104_mclk`.
         ChipId::Gp104 => &[0x1b82_10de, 0x1b80_10de, 0x1bb0_10de],
         _ => &[],
     };

@@ -2187,7 +2187,7 @@ pub(crate) unsafe fn update_live_telemetry(
             } else if boot_id.boot0_arch == 0x130
                 && ((boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de)
                     || (boot_id.boot0_impl == 0x4
-                        && matches!(f.pci_device_id, 0x1b82_10de | 0x1b80_10de)))
+                        && matches!(f.pci_device_id, 0x1b82_10de | 0x1b80_10de | 0x1bb0_10de)))
                 && crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
             {
                 // GP102/GP104 REFMPLL/DRAMPLL decode (same registers in both traces), sampled
