@@ -601,6 +601,8 @@ pub struct LiveEngine {
     pub runlist_bufs: [[u64; 2]; MAX_RUNLISTS],
     pub runlist_flip: [u8; MAX_RUNLISTS],
     pub runlist_pending: [[bool; 2]; MAX_RUNLISTS],
+    /// A long teardown preempt wait already ran out: do not spend it again on the next group.
+    pub preempt_stuck: bool,
     pub runlist_active: u32,
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
@@ -686,6 +688,7 @@ impl LiveEngine {
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
             runlist_flip: [0; MAX_RUNLISTS],
             runlist_pending: [[false; 2]; MAX_RUNLISTS],
+            preempt_stuck: false,
             runlist_active: 0,
             runlist_write_pos: 0,
             runlist_entries: 0,
@@ -4160,6 +4163,7 @@ impl LiveEngine {
         }
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
+        self.preempt_stuck = false;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -4721,13 +4725,31 @@ fn runlist_wait_loop(mut read_eng_rl: impl FnMut() -> u32, mut delay_1us: impl F
     false
 }
 
+/// Default TSG preempt wait, and the one used on the signed-PMU Pascal boards.
+const PREEMPT_WAIT_US: u32 = 50_000;
+const PREEMPT_WAIT_RUNNING_US: u32 = 2_000_000;
+
+/// How long a TSG preempt may wait, microseconds. Compute runs to a wait-for-idle boundary, so
+/// the preempt of a client killed inside a kernel completes only when that kernel ends. With
+/// the 50 ms default the caller went on to free the client's memory under the running kernel,
+/// PGRAPH never drained, and the runtime teardown ended in -5 with the module pinned (P5000,
+/// 2026-12-11: 0.7-1.2 s kernels, notes 0x4c4700de/df). A caller's own timeout always wins, and
+/// after one long wait has run out the short one is used so a dead engine cannot add up.
+const fn preempt_budget_us(requested: Option<u32>, signed_pascal: bool, stuck: bool) -> u32 {
+    match requested {
+        Some(us) => us,
+        None if signed_pascal && !stuck => PREEMPT_WAIT_RUNNING_US,
+        None => PREEMPT_WAIT_US,
+    }
+}
+
 #[inline]
 fn preempt_wait_loop(
     timeout_us: Option<u32>,
     mut read_preempt: impl FnMut() -> u32,
     mut delay_1us: impl FnMut(),
 ) -> NvStatus {
-    let budget = timeout_us.unwrap_or(50_000);
+    let budget = timeout_us.unwrap_or(PREEMPT_WAIT_US);
     let mut elapsed = 0u32;
     loop {
         let v = read_preempt();
@@ -5415,11 +5437,16 @@ impl Engine for LiveEngine {
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
+            let budget =
+                preempt_budget_us(timeout_us, self.has_gp107_graphics(), self.preempt_stuck);
             let st = preempt_wait_loop(
-                timeout_us,
+                Some(budget),
                 || self.rd32(TSG_PREEMPT_REG),
                 || unsafe { nv_rs_os_busy_us(1) },
             );
+            if budget == PREEMPT_WAIT_RUNNING_US {
+                self.preempt_stuck = st != status::OK;
+            }
             self.flush_bus();
             return st;
         }
@@ -7220,6 +7247,14 @@ mod tests {
         let st_def = preempt_wait_loop(None, || 1 << 20, || def_sleeps += 1);
         assert_eq!(st_def, NvStatus(0x65));
         assert_eq!(def_sleeps, 50_000);
+    }
+
+    #[test]
+    fn preempt_budget_waits_for_a_running_kernel_once() {
+        assert_eq!(preempt_budget_us(None, true, false), 2_000_000);
+        assert_eq!(preempt_budget_us(None, true, true), 50_000);
+        assert_eq!(preempt_budget_us(None, false, false), 50_000);
+        assert_eq!(preempt_budget_us(Some(5_000), true, false), 5_000);
     }
 
     #[test]

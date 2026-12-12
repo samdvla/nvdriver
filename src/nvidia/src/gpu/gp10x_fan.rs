@@ -7,8 +7,17 @@
 //! - Original-driver mmiotrace (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`:
 //!   L177261-L177264 register preconditions; L779229-L779518 class 0x16; L780056-L780353 class 0x17;
 //!   L780420-L780690 load; L1110730-L1110995 unload)
+//! - Quadro P5000 (`10de:1bb0`, VBIOS 86.04.69.00.20) stock 580.173.02 mmiotrace
+//!   (`p5000-stock-cold-warm`): same register preconditions (`0x10eb10 = 0x190003e8`,
+//!   `0x204b0 = 0x60`, 12 of 12 reads); the cooler and policy groups the stock driver uploaded at
+//!   every load are byte for byte what this module builds from that board's own VBIOS tables,
+//!   followed by the same unit 0x12 load RPC (lines 785439-785785) and the unload at close. The
+//!   host never accessed the PWM duty register, so the trace holds no duty values.
 
-use super::{gp10x_mclk_p0::PCI_ID_GTX_1080_TI, pmu_pmgr::write_boardobjgrp_e32_header, rom_bit};
+use super::{
+    gp104_mclk::PCI_ID_QUADRO_P5000, gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
+    pmu_pmgr::write_boardobjgrp_e32_header, rom_bit,
+};
 use nv_rs_abi::NvStatus;
 
 pub const UNIT_FAN: u8 = 0x12;
@@ -56,6 +65,9 @@ const COOLER_TYPE_ACTIVE_PWM_TACH_CORR: u8 = 0x02;
 const POLICY_TYPE_NONE: u8 = 0x00;
 const POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM: u8 = 0x01;
 
+/// Temperatures (C) of the low, middle and high point of the cooler-running curve.
+pub const COOL_CURVE_C: [i16; 3] = [40, 60, 75];
+
 const DCB_GPIO_FUNC_FAN: u8 = 0x09;
 const PWM_SOURCE_SCI_FAN: u32 = 0x0a;
 const COOLER_SCALING_UNITY_SFXP4_12: u16 = 0x1000;
@@ -64,11 +76,13 @@ const COOLER_SCALING_UNITY_SFXP4_12: u16 = 0x1000;
 /// - `0`: off (do not touch PMU unit `0x12`)
 /// - `1`: parse VBIOS, build cooler/policy payloads, and upload/load via PMU unit `0x12`
 /// - `2`: dry-run (parse VBIOS, build and log both payloads in full hex; send nothing to unit `0x12`)
+/// - `3`: like `1` with the cooler-running curve (`FanTables::with_cool_curve`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FanPmuMode {
     Off,
     Enable,
     DryRun,
+    EnableCool,
 }
 
 impl FanPmuMode {
@@ -76,6 +90,7 @@ impl FanPmuMode {
         match value {
             1 => Self::Enable,
             2 => Self::DryRun,
+            3 => Self::EnableCool,
             _ => Self::Off,
         }
     }
@@ -141,7 +156,7 @@ pub struct FanTables {
 }
 
 pub fn is_supported_device(pci_id: u32) -> bool {
-    pci_id == PCI_ID_GTX_1080_TI
+    matches!(pci_id, PCI_ID_GTX_1080_TI | PCI_ID_QUADRO_P5000)
 }
 
 pub fn is_sane_pwm_period(pwm_period: u32) -> bool {
@@ -469,6 +484,18 @@ impl FanTables {
         })
     }
 
+    /// The board's own three (PWM, RPM) curve points reached earlier: at `COOL_CURVE_C` instead
+    /// of the VBIOS temperatures (Quadro P5000: 42 / 82.5 / 90 C). Only ever moves a point to a
+    /// lower temperature, so the fan never runs slower than with the VBIOS curve.
+    pub fn with_cool_curve(mut self) -> Self {
+        let p = &mut self.policy;
+        let [low, mid, high] = COOL_CURVE_C;
+        p.tj_low = p.tj_low.min(low * 32);
+        p.tj_mid = p.tj_mid.min(mid * 32);
+        p.tj_high = p.tj_high.min(high * 32);
+        self
+    }
+
     #[inline(never)]
     pub fn serialize_cooler(&self, out: &mut [u8]) -> Result<(), NvStatus> {
         if out.len() != COOLER_GROUP_BYTES {
@@ -603,6 +630,96 @@ mod tests {
         [0x0d, 0x3d, 0x00, 0x18, 0xef],
         [0x10, 0x09, 0x00, 0x80, 0xbf],
     ];
+
+    /// Quadro P5000 VBIOS 86.04.69.00.20 (PROM reads of the stock driver in the P5000 trace).
+    const P5000_COOLER_TABLE: [u8; 30] = [
+        0x10, 0x04, 0x1a, 0x01, 0x02, 0x00, 0x14, 0x64, 0x3d, 0x02, 0x00, 0x10, 0x00, 0x00, 0x09,
+        0x78, 0x69, 0x00, 0x4c, 0x04, 0x68, 0x10, 0x85, 0x0b, 0x88, 0x13, 0x00, 0x64, 0x00, 0x00,
+    ];
+    const P5000_POLICY_TABLE: [u8; 58] = [
+        0x10, 0x05, 0x35, 0x01, 0x00, 0x01, 0x01, 0x00, 0xc8, 0x00, 0x42, 0x00, 0xbe, 0xff, 0x23,
+        0x2b, 0x0a, 0x01, 0x00, 0x02, 0x80, 0x00, 0x1c, 0x2d, 0x4d, 0x00, 0x40, 0x05, 0x4c, 0x04,
+        0x50, 0x0a, 0x98, 0x08, 0x40, 0x0b, 0x68, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00,
+    ];
+    const P5000_GPIO_ENTRIES: [[u8; 5]; 2] = [
+        [0x0d, 0x3d, 0x00, 0x18, 0xef],
+        [0x10, 0x09, 0x00, 0x80, 0xbf],
+    ];
+    /// Non-zero prefixes of the groups the stock driver uploaded on the P5000 (BAR3 0x1a650
+    /// and 0x1b060, every load in the trace).
+    const P5000_TRACED_COOLER: [u8; 74] = [
+        0x01, 0xff, 0x16, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x0d, 0x00, 0x00, 0x00, 0x4c, 0x04,
+        0x00, 0x00, 0x68, 0x10, 0x00, 0x00, 0x33, 0x33, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0xe8,
+        0x03, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x7c, 0x81, 0x4a, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x85, 0x0b,
+    ];
+    const P5000_TRACED_POLICY: [u8; 113] = [
+        0x01, 0xff, 0x17, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0xbe, 0xff, 0x00, 0x00, 0x23, 0x2b, 0x00, 0x00, 0x0a,
+        0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x80, 0x52, 0x00, 0x00,
+        0x33, 0x73, 0x00, 0x00, 0x98, 0x08, 0x00, 0x00, 0x00, 0x13, 0x01, 0x00, 0x29, 0x1b, 0x00,
+        0x00, 0x00, 0xec, 0x0a, 0x00, 0xab, 0x0a, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+    ];
+
+    fn p5000_tables() -> FanTables {
+        let rom = build_synthetic_rom(
+            &P5000_COOLER_TABLE,
+            &P5000_POLICY_TABLE,
+            &P5000_GPIO_ENTRIES,
+        );
+        FanTables::from_rom(
+            &rom,
+            PCI_ID_QUADRO_P5000,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn p5000_payloads_match_its_stock_trace_byte_for_byte() {
+        let tables = p5000_tables();
+        let mut cooler = std::vec![0xaa; COOLER_GROUP_BYTES];
+        tables.serialize_cooler(&mut cooler).unwrap();
+        assert_eq!(cooler[..P5000_TRACED_COOLER.len()], P5000_TRACED_COOLER);
+        assert!(cooler[P5000_TRACED_COOLER.len()..].iter().all(|&b| b == 0));
+        let mut policy = std::vec![0xaa; POLICY_GROUP_BYTES];
+        tables.serialize_policy(&mut policy).unwrap();
+        assert_eq!(policy[..P5000_TRACED_POLICY.len()], P5000_TRACED_POLICY);
+        assert!(policy[P5000_TRACED_POLICY.len()..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn cool_curve_only_moves_the_temperatures_down() {
+        assert_eq!(FanPmuMode::from_param(3), FanPmuMode::EnableCool);
+        let stock = p5000_tables();
+        let cool = stock.with_cool_curve();
+        assert_eq!(cool.cooler, stock.cooler);
+        assert_eq!(
+            (cool.policy.tj_low, cool.policy.tj_mid, cool.policy.tj_high),
+            (40 * 32, 60 * 32, 75 * 32)
+        );
+        assert_eq!(
+            PolicyEntry {
+                tj_low: stock.policy.tj_low,
+                tj_mid: stock.policy.tj_mid,
+                tj_high: stock.policy.tj_high,
+                ..cool.policy
+            },
+            stock.policy
+        );
+        assert!(cool.policy.tj_low < stock.policy.tj_low);
+        assert!(cool.policy.tj_mid < stock.policy.tj_mid);
+        assert!(cool.policy.tj_high < stock.policy.tj_high);
+        let mut out = std::vec![0u8; POLICY_GROUP_BYTES];
+        cool.serialize_policy(&mut out).unwrap();
+        assert_ne!(out[..P5000_TRACED_POLICY.len()], P5000_TRACED_POLICY);
+    }
 
     fn build_synthetic_rom(
         cooler_table: &[u8],
@@ -995,7 +1112,7 @@ mod tests {
         assert_eq!(FanPmuMode::from_param(0), FanPmuMode::Off);
         assert_eq!(FanPmuMode::from_param(1), FanPmuMode::Enable);
         assert_eq!(FanPmuMode::from_param(2), FanPmuMode::DryRun);
-        assert_eq!(FanPmuMode::from_param(3), FanPmuMode::Off);
+        assert_eq!(FanPmuMode::from_param(4), FanPmuMode::Off);
         assert_eq!(FanPmuMode::from_param(u32::MAX), FanPmuMode::Off);
     }
 }

@@ -85,8 +85,9 @@ pub enum Step {
     SeqPad(&'static [u32], u32),
     /// GDDR5X training pattern RAM in the GP102 ten-write order: `(pattern byte, word)` per entry.
     TrainingPatternsX(&'static [(u32, u32)]),
-    /// Like `SeqPad`, and the script's single DRAMPLL coefficient write (`0x132004`) takes the
-    /// coefficient chosen for this switch (`patch_drampll`, `p5000_mclk_request`).
+    /// Like `SeqPad`, and the script's single writes of the three REFMPLL words and the DRAMPLL
+    /// coefficient take the values chosen for this switch (`patch_mclk_pll`,
+    /// `p5000_mclk_request`).
     SeqPadDram(&'static [u32], u32),
 }
 
@@ -1697,13 +1698,27 @@ pub const DOWN_P0_TO_P8_QUADRO_P5000: [Step; 18] = [
 //   decodes to 4513.5, not the 5005 MHz its table states; that path is not traced here and is
 //   not used.
 //
-// What changes: ONLY the DRAMPLL N, written into the P8 -> P0 script at the place where the
-// P5000's own cold-load P8 -> P0 script writes it (`0x132000 = 0x98010000`, `0x132004`,
-// `0x132000 = 0x98010001`; P5000 trace line 897863, script at 898145; the GTX 1070 Ti and GTX
-// 1080 scripts write it at the same place). REFMPLL stays as traced, because `0x132030` bits
-// 15:0 and `0x132034` bits 31:16 change with the REFMPLL operating point in every trace and
-// cannot be derived. DRAMPLL N = 17, 18, 19, 20 gives 4513.5, 4779.0, 5044.5, 5310.0 MHz
-// (+0, +5.9, +11.8, +17.6 %); the GP102 trace already runs a DRAMPLL at x20 (5508 MHz).
+// What changes: the DRAMPLL N, and above 4513 MHz optionally the REFMPLL operating point.
+// - DRAMPLL: written into the P8 -> P0 script at the place where the P5000's own cold-load
+//   P8 -> P0 script writes it (`0x132000 = 0x98010000`, `0x132004`, `0x132000 = 0x98010001`;
+//   P5000 trace line 897863, script at 898145).
+// - REFMPLL: `0x132030` bits 15:0 and `0x132034` bits 31:16 follow no formula that fits every
+//   traced point: N=50 -> 0001/0e5f (GP102 P0), N=51 -> 0002/fcb5 (GTX 1080 step A, frac 0),
+//   N=52 -> 0004/0938 (1070 Ti P0), N=53 -> 1009/0e67 (1070 Ti P2, frac 0x1555), N=58 ->
+//   1005/0c3a (P5000 and GTX 1080 P0), N=59 -> 0006/0667 (P8 and P5 on all four boards). They
+//   are the same on every board for the same N, so only whole traced word triples from GP104
+//   boards are used, never computed ones: 265.5 (P5000), 275.4 (GTX 1080 step A) and 286.2 MHz
+//   (GTX 1070 Ti P0). The 1070 Ti P2 point is left out (its decode, 3814, misses its 3802).
+// - The memory clock counter measured 4509 / 4774 / 5039 / 5305 MHz for 265.5 x 17..20 on this
+//   card, which confirms the formula.
+//
+// Declared limits (this board's VBIOS, BIT 'C' PLL table, read by the stock driver through PROM
+// in our trace): REFMPLL `0x132020` input 12-38, VCO 800-1620 MHz (every point used is inside);
+// DRAMPLL `0x132000` input 250-300 MHz (every point used is inside), output 2500-5000 MHz.
+// Everything above 5000 MHz is therefore outside the board's declared DRAMPLL range. It is not
+// a hard stop (5310 MHz locked, trained and passed long memory tests on this card, and the GTX
+// 1080 Ti runs the same PLL at 5508), but it is the reason every step above is opt-in.
+// The script's PLL lock polls (0x137390, timeout 0xfa00) are the same in every traced script.
 //
 // Left as traced (cycle counts recorded for 4513.5 MHz): the FBPA timing words 0x9a0248 /
 // 0x24c / 0x290..0x2a8 / 0x300 / 0x330..0x354 / 0x1f30, the FBIO P0 bank, `0x900050 = 0x50`.
@@ -1718,42 +1733,96 @@ pub const DOWN_P0_TO_P8_QUADRO_P5000: [Step; 18] = [
 pub const P5000_DRAMPLL_P0: u32 = 0x0001_1101;
 /// Traced P5000 P0 REFMPLL output (`0x132024 = 0x00063a01`, `0x132034 = 0x0c3a1000`).
 pub const P5000_REFMPLL_P0_KHZ: u32 = 265_500;
-/// Accepted `gp104_mclk_p0_mhz` range for the P5000 (0 = the traced clock).
+/// Accepted `gp104_mclk_p0_mhz` range for the P5000 (0 = the traced clock): up to 265.5 x 23.
 pub const P5000_MCLK_REQ_MIN_MHZ: u32 = 4_513;
-pub const P5000_MCLK_REQ_MAX_MHZ: u32 = 5_500;
-/// DRAMPLL N range used: 17 is the traced value; 20 is the highest that stays at or below
-/// `P5000_MCLK_REQ_MAX_MHZ`.
+pub const P5000_MCLK_REQ_MAX_MHZ: u32 = 6_106;
+/// DRAMPLL N range used: 17 is the traced value.
 pub const P5000_DRAMPLL_N_MIN: u32 = 17;
-pub const P5000_DRAMPLL_N_MAX: u32 = 20;
+pub const P5000_DRAMPLL_N_MAX: u32 = 23;
+
+/// One traced REFMPLL operating point: the three words as one unit, and its output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefMpll {
+    pub ssd0_132030: u32,
+    pub ssd1_132034: u32,
+    pub coeff_132024: u32,
+    pub khz: u32,
+}
+
+/// Traced GP104 REFMPLL points (P5000 P0, GTX 1080 step A, GTX 1070 Ti P0); see above.
+pub const REFMPLL_POINTS: [RefMpll; 3] = [
+    RefMpll {
+        ssd0_132030: 0x1000_1005,
+        ssd1_132034: 0x0c3a_1000,
+        coeff_132024: 0x0006_3a01,
+        khz: P5000_REFMPLL_P0_KHZ,
+    },
+    RefMpll {
+        ssd0_132030: 0x0000_0002,
+        ssd1_132034: 0xfcb5_0000,
+        coeff_132024: 0x0005_3301,
+        khz: 275_400,
+    },
+    RefMpll {
+        ssd0_132030: 0x1000_0004,
+        ssd1_132034: 0x0938_1000,
+        coeff_132024: 0x0005_3401,
+        khz: 286_200,
+    },
+];
+
+/// PLL words of one P0 memory clock: a traced REFMPLL point and a DRAMPLL coefficient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MclkPll {
+    pub refmpll: RefMpll,
+    pub drampll: u32,
+}
+
+impl MclkPll {
+    pub fn is_above_traced(&self) -> bool {
+        self.refmpll != REFMPLL_POINTS[0] || self.drampll != P5000_DRAMPLL_P0
+    }
+}
 
 /// What a `gp104_mclk_p0_mhz` request means for the P5000.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MclkRequest {
     /// 0: the traced switch, unchanged.
     Traced,
-    /// DRAMPLL coefficient for `0x132004` and the resulting memory clock in kHz.
-    DramPll { coeff: u32, khz: u32 },
-    /// Outside 4513..=5500 MHz: refuse the switch (memory stays at its boot clock).
+    /// PLL words for the switch and the resulting memory clock in kHz.
+    Stepped { pll: MclkPll, khz: u32 },
+    /// Outside 4513..=6106 MHz: refuse the switch (memory stays at its boot clock).
     Refused,
 }
 
-/// Rounds the request down to the next DRAMPLL step (265.5 MHz) at or below it.
-pub const fn p5000_mclk_request(mhz: u32) -> MclkRequest {
+/// The highest clock at or below the request over every `REFMPLL_POINTS` x N = 17..=23.
+pub fn p5000_mclk_request(mhz: u32) -> MclkRequest {
     if mhz == 0 {
         return MclkRequest::Traced;
     }
-    if mhz < P5000_MCLK_REQ_MIN_MHZ || mhz > P5000_MCLK_REQ_MAX_MHZ {
+    if !(P5000_MCLK_REQ_MIN_MHZ..=P5000_MCLK_REQ_MAX_MHZ).contains(&mhz) {
         return MclkRequest::Refused;
     }
-    // +500 kHz so that the nominal figures (4513, 4779, 5044, 5310) land on their step.
-    let n = (mhz * 1000 + 500) / P5000_REFMPLL_P0_KHZ;
-    if n < P5000_DRAMPLL_N_MIN || n > P5000_DRAMPLL_N_MAX {
-        return MclkRequest::Refused;
+    // +999 kHz so that a clock's whole-MHz figure (4513, 5044, 5437, ...) selects it.
+    let limit = mhz * 1000 + 999;
+    let mut best = MclkRequest::Refused;
+    let mut best_khz = 0;
+    for refmpll in REFMPLL_POINTS {
+        for n in P5000_DRAMPLL_N_MIN..=P5000_DRAMPLL_N_MAX {
+            let khz = refmpll.khz * n;
+            if khz <= limit && khz > best_khz {
+                best_khz = khz;
+                best = MclkRequest::Stepped {
+                    pll: MclkPll {
+                        refmpll,
+                        drampll: 0x0001_0001 | (n << 8),
+                    },
+                    khz,
+                };
+            }
+        }
     }
-    MclkRequest::DramPll {
-        coeff: 0x0001_0001 | (n << 8),
-        khz: P5000_REFMPLL_P0_KHZ * n,
-    }
+    best
 }
 
 /// A DRAMPLL coefficient this module may write: M = 1, PL = 1, N in the P5000 range.
@@ -1765,13 +1834,21 @@ pub const fn p5000_drampll_ok(coeff: u32) -> bool {
         && n <= P5000_DRAMPLL_N_MAX
 }
 
-/// Sets the value of the script's only `0x132004` write. `None` if the script is malformed,
-/// has no or more than one such write, or `coeff` is not a P5000 coefficient.
-pub fn patch_drampll(words: &mut [u32], coeff: u32) -> Option<()> {
-    if !p5000_drampll_ok(coeff) {
+/// Sets the values of the script's only writes of `0x132030`, `0x132034`, `0x132024` and
+/// `0x132004`. `None`, with the script unchanged, if it is malformed, any of the four is
+/// missing or repeated, the REFMPLL point is not a traced one or the DRAMPLL coefficient is not
+/// a P5000 one.
+pub fn patch_mclk_pll(words: &mut [u32], pll: &MclkPll) -> Option<()> {
+    if !p5000_drampll_ok(pll.drampll) || !REFMPLL_POINTS.contains(&pll.refmpll) {
         return None;
     }
-    let mut at = None;
+    let targets = [
+        (0x0013_2030, pll.refmpll.ssd0_132030),
+        (0x0013_2034, pll.refmpll.ssd1_132034),
+        (0x0013_2024, pll.refmpll.coeff_132024),
+        (0x0013_2004, pll.drampll),
+    ];
+    let mut at = [0usize; 4];
     let mut i = 0usize;
     while i < words.len() {
         let n = (words[i] >> 16) as usize;
@@ -1781,18 +1858,23 @@ pub fn patch_drampll(words: &mut [u32], coeff: u32) -> Option<()> {
         if words[i] & 0xffff == 0x0021 {
             let mut k = i + 1;
             while k + 1 < i + n {
-                if words[k] == 0x0013_2004 {
-                    if at.is_some() {
+                if let Some(t) = targets.iter().position(|&(reg, _)| reg == words[k]) {
+                    if at[t] != 0 {
                         return None;
                     }
-                    at = Some(k + 1);
+                    at[t] = k + 1;
                 }
                 k += 2;
             }
         }
         i += n;
     }
-    words[at?] = coeff;
+    if at.contains(&0) {
+        return None;
+    }
+    for (&slot, &(_, value)) in at.iter().zip(targets.iter()) {
+        words[slot] = value;
+    }
     Some(())
 }
 
@@ -1850,7 +1932,7 @@ const fn insert_drampll_write(src: &[u32; 283]) -> [u32; 285] {
     out
 }
 
-/// P8 -> P0 script carrying a DRAMPLL write (value patched per switch by `patch_drampll`).
+/// P8 -> P0 script carrying a DRAMPLL write (PLL words patched per switch by `patch_mclk_pll`).
 pub const SEQ_P5000_P8_TO_P0_DRAMPLL: [u32; 285] = insert_drampll_write(&SEQ_P5000_P8_TO_P0);
 
 /// `UP_P8_TO_P0_QUADRO_P5000` with the DRAMPLL-carrying P8 -> P0 script; every other step as
@@ -2354,25 +2436,73 @@ mod p5000_tests {
         assert_eq!(mclk_khz(1, P8_ENTRY_REFMPLL, 0x0667_1000, 0), Some(405_000));
     }
 
+    fn stepped(mhz: u32) -> (MclkPll, u32) {
+        match p5000_mclk_request(mhz) {
+            MclkRequest::Stepped { pll, khz } => (pll, khz),
+            other => panic!("{mhz}: {other:?}"),
+        }
+    }
+
     #[test]
-    fn mclk_request_maps_to_drampll_steps() {
+    fn refmpll_points_are_whole_traced_triples() {
+        for (point, script) in REFMPLL_POINTS.iter().zip([
+            &SEQ_P5000_P8_TO_P0[..],
+            &SEQ_1080_P8_TO_P0_A[..],
+            &SEQ_P8_TO_P0[..],
+        ]) {
+            assert_eq!(last_write(script, 0x0013_2030), Some(point.ssd0_132030));
+            assert_eq!(last_write(script, 0x0013_2034), Some(point.ssd1_132034));
+            assert_eq!(last_write(script, 0x0013_2024), Some(point.coeff_132024));
+            assert_eq!(
+                mclk_khz(1, point.coeff_132024, point.ssd1_132034, 0),
+                Some(point.khz)
+            );
+            // VBIOS PLL table: DRAMPLL input 250..=300 MHz.
+            assert!((250_000..=300_000).contains(&point.khz));
+        }
+    }
+
+    #[test]
+    fn mclk_request_picks_the_highest_traced_step_at_or_below() {
         assert_eq!(p5000_mclk_request(0), MclkRequest::Traced);
-        for bad in [1, 4_000, 4_512, 5_501, 9_999, u32::MAX / 1000] {
+        for bad in [1, 4_000, 4_512, 6_107, 9_999, u32::MAX] {
             assert_eq!(p5000_mclk_request(bad), MclkRequest::Refused, "{bad}");
         }
-        let step = |mhz| match p5000_mclk_request(mhz) {
-            MclkRequest::DramPll { coeff, khz } => (coeff, khz),
-            other => panic!("{mhz}: {other:?}"),
-        };
-        assert_eq!(step(4_513), (P5000_DRAMPLL_P0, 4_513_500));
-        assert_eq!(step(4_700), (P5000_DRAMPLL_P0, 4_513_500));
-        assert_eq!(step(4_779), (0x0001_1201, 4_779_000));
-        assert_eq!(step(5_044), (0x0001_1301, 5_044_500));
-        assert_eq!(step(5_310), (0x0001_1401, 5_310_000));
-        assert_eq!(step(5_500), (0x0001_1401, 5_310_000));
-        for (coeff, khz) in [step(4_513), step(4_779), step(5_044), step(5_310)] {
-            assert!(p5000_drampll_ok(coeff));
-            assert_eq!(mclk_khz(2, 0x0006_3a01, 0x0c3a_1000, coeff), Some(khz));
+        for (mhz, khz, refmpll, drampll) in [
+            (4_513, 4_513_500, 0, 0x0001_1101),
+            (4_779, 4_779_000, 0, 0x0001_1201),
+            (5_044, 5_044_500, 0, 0x0001_1301),
+            (5_310, 5_310_000, 0, 0x0001_1401),
+            (5_436, 5_310_000, 0, 0x0001_1401),
+            (5_437, 5_437_800, 2, 0x0001_1301),
+            (5_508, 5_508_000, 1, 0x0001_1401),
+            (5_575, 5_575_500, 0, 0x0001_1501),
+            (5_724, 5_724_000, 2, 0x0001_1401),
+            (5_783, 5_783_400, 1, 0x0001_1501),
+            (5_841, 5_841_000, 0, 0x0001_1601),
+            (6_010, 6_010_200, 2, 0x0001_1501),
+            (6_058, 6_058_800, 1, 0x0001_1601),
+            (6_106, 6_106_500, 0, 0x0001_1701),
+        ] {
+            let (pll, got) = stepped(mhz);
+            assert_eq!(got, khz, "{mhz}");
+            assert_eq!(pll.refmpll, REFMPLL_POINTS[refmpll], "{mhz}");
+            assert_eq!(pll.drampll, drampll, "{mhz}");
+        }
+        for mhz in P5000_MCLK_REQ_MIN_MHZ..=P5000_MCLK_REQ_MAX_MHZ {
+            let (pll, khz) = stepped(mhz);
+            assert!(khz <= mhz * 1000 + 999 && khz >= 4_513_500);
+            assert!(p5000_drampll_ok(pll.drampll));
+            // What telemetry will decode from the programmed registers.
+            assert_eq!(
+                mclk_khz(
+                    2,
+                    pll.refmpll.coeff_132024,
+                    pll.refmpll.ssd1_132034,
+                    pll.drampll
+                ),
+                Some(khz)
+            );
         }
     }
 
@@ -2412,32 +2542,59 @@ mod p5000_tests {
     }
 
     #[test]
-    fn patch_drampll_writes_only_valid_coefficients() {
+    fn patch_mclk_pll_writes_only_the_four_pll_words() {
+        for mhz in [4_513, 5_310, 5_437, 5_508, 6_106] {
+            let (pll, _) = stepped(mhz);
+            let mut s = SEQ_P5000_P8_TO_P0_DRAMPLL;
+            patch_mclk_pll(&mut s, &pll).unwrap();
+            let mut a = writes(&s);
+            let mut b = writes(&SEQ_P5000_P8_TO_P0_DRAMPLL);
+            for _ in 0..writes(&s).count() {
+                let ((ra, va), (rb, vb)) = (a.next().unwrap(), b.next().unwrap());
+                assert_eq!(ra, rb);
+                let want = match ra {
+                    0x0013_2030 => pll.refmpll.ssd0_132030,
+                    0x0013_2034 => pll.refmpll.ssd1_132034,
+                    0x0013_2024 => pll.refmpll.coeff_132024,
+                    0x0013_2004 => pll.drampll,
+                    _ => vb,
+                };
+                assert_eq!(va, want, "{ra:#x}");
+            }
+        }
+        // 4513 through the patch is the traced script plus the cold-load DRAMPLL write.
         let mut s = SEQ_P5000_P8_TO_P0_DRAMPLL;
-        assert!(patch_drampll(&mut s, 0x0001_1301).is_some());
-        assert_eq!(last_write(&s, 0x0013_2004), Some(0x0001_1301));
-        assert_eq!(
-            s.iter()
-                .zip(SEQ_P5000_P8_TO_P0_DRAMPLL.iter())
-                .filter(|(a, b)| a != b)
-                .count(),
-            1
-        );
-        for bad in [
+        patch_mclk_pll(&mut s, &stepped(4_513).0).unwrap();
+        assert_eq!(s, SEQ_P5000_P8_TO_P0_DRAMPLL);
+
+        let good = stepped(5_310).0;
+        let refused = |pll: MclkPll| {
+            let mut t = SEQ_P5000_P8_TO_P0_DRAMPLL;
+            assert!(patch_mclk_pll(&mut t, &pll).is_none(), "{pll:x?}");
+            assert_eq!(t, SEQ_P5000_P8_TO_P0_DRAMPLL);
+        };
+        for drampll in [
             0x0001_1001,
-            0x0001_1501,
+            0x0001_1801,
             0x0002_1201,
             0x0001_1202,
             0x8001_1201,
             0,
         ] {
-            let mut t = SEQ_P5000_P8_TO_P0_DRAMPLL;
-            assert!(patch_drampll(&mut t, bad).is_none(), "{bad:#x}");
-            assert_eq!(t, SEQ_P5000_P8_TO_P0_DRAMPLL);
+            refused(MclkPll { drampll, ..good });
         }
+        // A REFMPLL point with one word from another point is not a traced triple.
+        refused(MclkPll {
+            refmpll: RefMpll {
+                ssd0_132030: REFMPLL_POINTS[1].ssd0_132030,
+                ..REFMPLL_POINTS[0]
+            },
+            ..good
+        });
         // The traced warm script has no DRAMPLL write to patch.
         let mut w = SEQ_P5000_P8_TO_P0;
-        assert!(patch_drampll(&mut w, P5000_DRAMPLL_P0).is_none());
+        assert!(patch_mclk_pll(&mut w, &good).is_none());
+        assert_eq!(w, SEQ_P5000_P8_TO_P0);
     }
 
     #[test]
