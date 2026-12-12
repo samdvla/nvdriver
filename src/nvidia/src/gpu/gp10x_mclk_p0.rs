@@ -1248,6 +1248,8 @@ const GP100_THERM_TEMP_MASK: u32 = 0x0001_fff8;
 pub const THERMAL_COOLDOWN_DEFAULT_C: u32 = 84;
 pub const THERMAL_STEPDOWN_DEFAULT_C: u32 = 90;
 pub const THERMAL_HARD_LATCH_C: u32 = 91;
+/// Default step-down while the memory runs above its traced P0 clock (cooldown 6 C lower).
+pub const THERMAL_STEPDOWN_OVERCLOCKED_C: u32 = 85;
 pub const THERMAL_STEPDOWN_SAMPLES: u32 = 3;
 pub const THERMAL_COOLDOWN_SAMPLES: u32 = 30;
 pub const THERMAL_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000;
@@ -1301,6 +1303,16 @@ pub struct ThermalGuard {
     mclk_p0_before_trip: bool,
     p0_denied: bool,
     latched: bool,
+}
+
+/// The `gp10x_thermal_trip_c` value to evaluate with: an explicit setting always wins; unset
+/// (0) means `THERMAL_STEPDOWN_OVERCLOCKED_C` while the memory clock is above the traced one.
+pub const fn effective_trip_c(param_c: u32, overclocked: bool) -> u32 {
+    if param_c == 0 && overclocked {
+        THERMAL_STEPDOWN_OVERCLOCKED_C
+    } else {
+        param_c
+    }
 }
 
 impl Default for ThermalGuard {
@@ -1465,6 +1477,34 @@ mod tests {
             i += sz;
         }
         assert!(saw_exit, "SEQ stream missing EXIT");
+    }
+
+    #[test]
+    fn overclocked_memory_trips_earlier_unless_a_trip_is_set() {
+        assert_eq!(
+            ThermalGuard::thresholds(effective_trip_c(0, false)),
+            (90, 84)
+        );
+        assert_eq!(
+            ThermalGuard::thresholds(effective_trip_c(0, true)),
+            (85, 79)
+        );
+        assert_eq!(effective_trip_c(88, true), 88);
+        assert_eq!(effective_trip_c(60, false), 60);
+        let mut guard = ThermalGuard::new();
+        let trip = effective_trip_c(0, true);
+        for _ in 0..THERMAL_STEPDOWN_SAMPLES - 1 {
+            assert_eq!(guard.step(Some(85), true, trip), ThermalAction::None);
+        }
+        assert_eq!(
+            guard.step(Some(85), true, trip),
+            ThermalAction::StepDownMclkP8
+        );
+        // 81 C clears the 84 C stock cooldown but not the overclocked one.
+        for _ in 0..THERMAL_COOLDOWN_SAMPLES * 2 {
+            assert_eq!(guard.step(Some(81), false, trip), ThermalAction::None);
+        }
+        assert!(guard.p0_denied());
     }
 
     #[test]

@@ -34,6 +34,8 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
+    fn nv_rs_legacy_vram_reserve_mb() -> u32;
+    fn nv_rs_pascal_gr_parity() -> u32;
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -2974,7 +2976,7 @@ fn try_gp107_signed_runtime(
     }
     unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+    let (_, runtime_floor, _) = legacy_vram_window(fb_bytes);
     if shadow <= runtime_floor {
         return Ok(false);
     }
@@ -3408,6 +3410,27 @@ pub(crate) fn effective_vram_limit_mb(pci: *mut core::ffi::c_void) -> u32 {
     } else {
         global
     }
+}
+
+/// The Maxwell/Pascal VRAM window with the load-time `legacy_vram_reserve_mb`.
+pub(crate) fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
+    nv_rs_core::mmu::vram::legacy_vram_window_reserved(vram_bytes, unsafe {
+        nv_rs_legacy_vram_reserve_mb()
+    })
+}
+
+/// A `legacy_vram_reserve_mb` value that was set but is not applied to this board.
+pub(crate) fn refused_vram_reserve(vram_bytes: u64) -> Option<u32> {
+    let mb = unsafe { nv_rs_legacy_vram_reserve_mb() };
+    (mb != 0 && !nv_rs_core::mmu::vram::legacy_reserve_ok(vram_bytes, mb)).then_some(mb)
+}
+
+pub(crate) const GR_PARITY_METHOD_0228: u32 = 1;
+pub(crate) const GR_PARITY_419F7C: u32 = 2;
+pub(crate) const GR_PARITY_ENABLE_BITS: u32 = 4;
+
+pub(crate) fn pascal_gr_parity(bit: u32) -> bool {
+    unsafe { nv_rs_pascal_gr_parity() & bit != 0 }
 }
 
 enum Gp100HbmTuneOutcome {

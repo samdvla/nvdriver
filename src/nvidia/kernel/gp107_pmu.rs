@@ -280,6 +280,9 @@ struct ClockHardware {
     mclk_supported: bool,
     thermal_guard: gp10x_mclk_p0::ThermalGuard,
     thermal_last_sample_ns: u64,
+    /// The last raise selected a P0 memory clock above the traced one; kept after a thermal
+    /// step-down so the cooldown threshold stays the matching one.
+    mclk_overclocked: bool,
     boost_tick_last_ns: u64,
     boost3: Option<Boost3Box>,
 }
@@ -615,12 +618,15 @@ impl BoardGroups {
 
     #[inline(never)]
     fn try_load_fan(
-        io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, rom: &[u8], dry_run: bool,
+        io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, rom: &[u8],
+        mode: gp10x_fan::FanPmuMode,
     ) -> Result<bool, NvStatus> {
+        let dry_run = mode == gp10x_fan::FanPmuMode::DryRun;
         let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
         let pwm_cfg0 = io.register(gp10x_fan::PWM_CONFIG_REG)?;
         let therm_ref = io.register(gp10x_fan::THERM_REF_REG)?;
         let tables = match gp10x_fan::FanTables::from_rom(rom, pci_id, pwm_cfg0, therm_ref) {
+            Ok(tables) if mode == gp10x_fan::FanPmuMode::EnableCool => tables.with_cool_curve(),
             Ok(tables) => tables,
             Err(reason) => {
                 io.note(0x4c47_0220, reason as u32);
@@ -757,7 +763,7 @@ impl BoardGroups {
                 io,
                 transport,
                 clock.rom.bytes(),
-                fan_mode == gp10x_fan::FanPmuMode::DryRun,
+                fan_mode,
             )?;
         }
         let mut fll = None;
@@ -2007,6 +2013,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_supported).write(false);
             core::ptr::addr_of_mut!((*hardware).thermal_guard).write(gp10x_mclk_p0::ThermalGuard::new());
             core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
+            core::ptr::addr_of_mut!((*hardware).mclk_overclocked).write(false);
             core::ptr::addr_of_mut!((*hardware).boost_tick_last_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost3).write(boost3);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
@@ -3043,7 +3050,7 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
         seq_buf: &mut ImageBuffer,
         steps: &[gp104_mclk::Step],
-        dram_coeff: u32,
+        pll: Option<gp104_mclk::MclkPll>,
     ) -> Result<(), NvStatus> {
         use gp104_mclk::Step;
         let board = gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?)
@@ -3100,7 +3107,7 @@ impl ClockHardware {
                         gp104_mclk::patch_pad_cal(dst, |reg| {
                             gp104_mclk::PAD_CAL_REGS.iter().position(|&r| r == reg).map(|i| pad[i])
                         })?;
-                        gp104_mclk::patch_drampll(dst, dram_coeff)?;
+                        gp104_mclk::patch_mclk_pll(dst, pll.as_ref()?)?;
                         Some(script.len())
                     })?;
                     Self::run_seq_words_in(seq_buf, io, transport, n, id)?;
@@ -3157,7 +3164,7 @@ impl ClockHardware {
     }
 
     /// Picks the P8 -> P0 steps for a board at its traced P8 entry state: the traced `up`, or
-    /// `up_dram` with the DRAMPLL coefficient for `gp104_mclk_p0_mhz` (read at every switch).
+    /// `up_dram` with the PLL words for `gp104_mclk_p0_mhz` (read at every switch).
     /// `Ok(None)` refuses the switch before any write (note 0x4c470243 = 5 out-of-range request,
     /// 6 the DRAMPLL is not at the traced P0 coefficient). Note 0x4c470246 = selected clock in
     /// MHz | DRAMPLL N << 24.
@@ -3165,9 +3172,9 @@ impl ClockHardware {
     fn select_gp104_up(
         io: &mut PmuIo<'_, '_>,
         board: &'static gp104_mclk::Board,
-    ) -> Result<Option<(&'static [gp104_mclk::Step], u32)>, NvStatus> {
+    ) -> Result<Option<(&'static [gp104_mclk::Step], Option<gp104_mclk::MclkPll>)>, NvStatus> {
         let (Some(up_dram), Some(traced)) = (board.up_dram, board.p0_drampll) else {
-            return Ok(Some((board.up, 0)));
+            return Ok(Some((board.up, None)));
         };
         let current = io.register(0x0013_2004)?;
         if current != traced {
@@ -3176,10 +3183,10 @@ impl ClockHardware {
             return Ok(None);
         }
         match gp104_mclk::p5000_mclk_request(unsafe { nv_rs_gp104_mclk_p0_mhz() }) {
-            gp104_mclk::MclkRequest::Traced => Ok(Some((board.up, 0))),
-            gp104_mclk::MclkRequest::DramPll { coeff, khz } => {
-                io.note(0x4c47_0246, (khz / 1000) | (((coeff >> 8) & 0xff) << 24));
-                Ok(Some((up_dram, coeff)))
+            gp104_mclk::MclkRequest::Traced => Ok(Some((board.up, None))),
+            gp104_mclk::MclkRequest::Stepped { pll, khz } => {
+                io.note(0x4c47_0246, (khz / 1000) | (((pll.drampll >> 8) & 0xff) << 24));
+                Ok(Some((up_dram, Some(pll))))
             }
             gp104_mclk::MclkRequest::Refused => {
                 io.note(0x4c47_0243, 5);
@@ -3345,12 +3352,12 @@ impl ClockHardware {
                 io.note(0x4c47_0243, 4);
                 return Ok(());
             };
-            let mut dram_coeff = 0u32;
+            let mut pll = None;
             let steps: &[gp104_mclk::Step] = match Self::log_mclk_snapshot(io, 0x0400) {
                 Some((r00, r24, cnt)) if gp104_mclk::p8_entry_state_ok(r00, r24, cnt) => {
                     match Self::select_gp104_up(io, board)? {
-                        Some((steps, coeff)) => {
-                            dram_coeff = coeff;
+                        Some((steps, stepped)) => {
+                            pll = stepped;
                             steps
                         }
                         None => return Ok(()),
@@ -3375,13 +3382,14 @@ impl ClockHardware {
                     return Ok(());
                 }
             };
+            self.mclk_overclocked = pll.is_some_and(|pll| pll.is_above_traced());
             self.mclk_touched = true;
             let res = Self::run_gp104_steps(
                 io,
                 transport,
                 self.seq_buf.as_mut().ok_or(INVALID_STATE)?,
                 steps,
-                dram_coeff,
+                pll,
             );
             if res.is_ok() {
                 self.mclk_p0_active = true;
@@ -3471,7 +3479,7 @@ impl ClockHardware {
                 Some(board) => board,
                 None => return Err(NvStatus::NOT_SUPPORTED),
             };
-            let res = Self::run_gp104_steps(io, transport, seq_buf, board.down, 0)
+            let res = Self::run_gp104_steps(io, transport, seq_buf, board.down, None)
                 .and_then(|()| Self::restore_p0_drampll(io, board));
             match res {
                 Ok(()) => {
@@ -3579,7 +3587,10 @@ impl ClockHardware {
             .register(gp10x_mclk_p0::GP100_THERM_SENSOR_REG)
             .ok()
             .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
-        let trip_override_c = unsafe { nv_rs_gp10x_thermal_trip_c() };
+        let trip_override_c = gp10x_mclk_p0::effective_trip_c(
+            unsafe { nv_rs_gp10x_thermal_trip_c() },
+            self.mclk_overclocked,
+        );
         match self.thermal_guard.step_context(
             temp_c,
             self.mclk_p0_active,

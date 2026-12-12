@@ -59,6 +59,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
+    fn nv_rs_legacy_vram_page_reuse() -> bool;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
@@ -579,6 +580,13 @@ impl Drop for PraminGuard {
     }
 }
 
+/// Method-buffer pages of one live channel group.
+#[derive(Clone, Copy)]
+struct GroupPages {
+    group: u32,
+    pages: [u64; RUNQUEUES],
+}
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     pub active: bool,
@@ -593,6 +601,15 @@ pub struct LiveEngine {
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
     pub vram_floor: u64,
+    /// Bytes from `vram_floor` to the end of VRAM (512 MiB unless `legacy_vram_reserve_mb`).
+    vram_reserved: u64,
+    /// Where `vram_cursor` started, for the arena use noted at teardown.
+    vram_arena_top: u64,
+    /// Freed instance and method-buffer pages (`vram::take_free_page`; opt-in).
+    free_pages: KernelVec<u64>,
+    free_pages_next: usize,
+    free_pages_reused: u32,
+    group_pages: KernelVec<GroupPages>,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -601,6 +618,8 @@ pub struct LiveEngine {
     pub runlist_bufs: [[u64; 2]; MAX_RUNLISTS],
     pub runlist_flip: [u8; MAX_RUNLISTS],
     pub runlist_pending: [[bool; 2]; MAX_RUNLISTS],
+    /// A long teardown preempt wait already ran out: do not spend it again on the next group.
+    pub preempt_stuck: bool,
     pub runlist_active: u32,
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
@@ -681,11 +700,18 @@ impl LiveEngine {
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
+            vram_reserved: 512 * 1024 * 1024,
+            vram_arena_top: 0,
+            free_pages: KernelVec::new(),
+            free_pages_next: 0,
+            free_pages_reused: 0,
+            group_pages: KernelVec::new(),
             dummy_page: 0,
             rm_default_pdb: 0,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
             runlist_flip: [0; MAX_RUNLISTS],
             runlist_pending: [[false; 2]; MAX_RUNLISTS],
+            preempt_stuck: false,
             runlist_active: 0,
             runlist_write_pos: 0,
             runlist_entries: 0,
@@ -767,6 +793,8 @@ impl LiveEngine {
         self.tsg_gr_ctxs.clear_and_free();
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
+        self.free_pages.clear_and_free();
+        self.group_pages.clear_and_free();
         for rl in self.uvm_rl_entries.iter_mut() {
             rl.clear_and_free();
         }
@@ -1013,10 +1041,70 @@ impl LiveEngine {
         let align = align.max(0x1000);
         let next = self.vram_cursor.checked_sub(bytes)? & !(align - 1);
         if next < self.vram_floor {
+            if bytes == 0x1000 && align == 0x1000 && !self.free_pages.is_empty() {
+                // FECS may still name a retired channel's page as its current context.
+                let current =
+                    nv_rs_core::mmu::vram::fecs_current_page(self.rd32(0x40_9b00));
+                let page = nv_rs_core::mmu::vram::take_free_page(
+                    self.free_pages.as_mut_slice(),
+                    &mut self.free_pages_next,
+                    current,
+                )?;
+                self.free_pages_reused = self.free_pages_reused.saturating_add(1);
+                return Some(page);
+            }
             return None;
         }
         self.vram_cursor = next;
         Some(next)
+    }
+
+    /// Keeps a freed 4 KiB page for reuse (`legacy_vram_page_reuse`, Pascal). While any runlist
+    /// submission is unconfirmed the hardware may still use the page: it is then left alone, as
+    /// every freed page was before.
+    fn recycle_page(&mut self, page: u64) {
+        if !self.arch_mode.is_pascal()
+            || !unsafe { nv_rs_legacy_vram_page_reuse() }
+            || page & 0xfff != 0
+            || page < self.vram_cursor
+            || page >= self.vram_arena_top
+            || self.preempt_stuck
+            || self.runlist_pending.iter().any(|pair| pair[0] || pair[1])
+            || self.free_pages.as_slice().contains(&page)
+        {
+            return;
+        }
+        if let Some(slot) = self.free_pages.iter_mut().find(|slot| **slot == 0) {
+            *slot = page;
+        } else {
+            let _ = self.free_pages.push(page);
+        }
+    }
+
+    /// Internal arena use at teardown: 0x4c470254 = KiB never touched (the low-water mark),
+    /// 0x4c470255 = KiB handed out, 0x4c470256 = free pages << 16 | reused pages.
+    fn note_vram_arena(&self) {
+        if self.vram_arena_top == 0 || self.pci.is_null() {
+            return;
+        }
+        let free = self.free_pages.iter().filter(|&&page| page != 0).count() as u32;
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0254,
+                (self.vram_cursor.saturating_sub(self.vram_floor) >> 10) as u32,
+            );
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0255,
+                (self.vram_arena_top.saturating_sub(self.vram_cursor) >> 10) as u32,
+            );
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0256,
+                (free.min(0xffff) << 16) | self.free_pages_reused.min(0xffff),
+            );
+        }
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
@@ -2003,6 +2091,8 @@ impl LiveEngine {
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
         self.vram_cursor = vram_cursor;
         self.vram_floor = vram_floor;
+        self.vram_reserved = 512 * 1024 * 1024;
+        self.vram_arena_top = 0;
         self.disarm_pgraph_irq();
         self.used_runlists = 0;
         self.golden_shadow.clear_and_free();
@@ -3157,6 +3247,9 @@ impl LiveEngine {
             return Err(-16);
         }
         let mut drained = true;
+        if self.active {
+            self.note_vram_arena();
+        }
         self.unmap_scrub_ce_bar1();
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
@@ -3407,7 +3500,7 @@ impl LiveEngine {
             return false;
         }
         let pdb_in_vram = pdb_phys >= self.vram_floor
-            && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+            && pdb_phys < self.vram_floor.saturating_add(self.vram_reserved);
         let pdb_is_sysmem = !pdb_in_vram;
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
@@ -4122,9 +4215,24 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        let (cursor, floor, _video_last) = crate::adapter_start::legacy_vram_window(vram_bytes);
+        if let Some(refused) = crate::adapter_start::refused_vram_reserve(vram_bytes) {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0257, refused) };
+        }
         self.vram_floor = floor;
         self.vram_cursor = graphics.map_or(cursor, |saved| cursor.min(saved.vram_limit));
+        self.vram_reserved = if crate::adapter_start::refused_vram_reserve(vram_bytes).is_none()
+            && floor > nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes).1
+        {
+            vram_bytes - floor
+        } else {
+            512 * 1024 * 1024
+        };
+        self.vram_arena_top = self.vram_cursor;
+        self.free_pages.clear_and_free();
+        self.group_pages.clear_and_free();
+        self.free_pages_next = 0;
+        self.free_pages_reused = 0;
         if graphics.is_some() && self.vram_cursor <= floor {
             self.pci = core::ptr::null_mut();
             self.gpu_id = 0;
@@ -4160,6 +4268,7 @@ impl LiveEngine {
         }
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
+        self.preempt_stuck = false;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -4665,6 +4774,29 @@ impl LiveEngine {
                         };
                         self.wr32(0x41_9bf0, next);
                     }
+                    // Compute method 0x0228 (nvgpu gp10b `SET_RD_COALESCE`). The stock driver
+                    // traps it on class 0xc1c0 with data 0 (16 of 16 in the P5000 trace) and
+                    // rewrites 0x419a3c; data 0 turns both read-coalesce bits off.
+                    0x0228
+                        if self.arch_mode.is_pascal()
+                            && crate::adapter_start::pascal_gr_parity(
+                                crate::adapter_start::GR_PARITY_METHOD_0228,
+                            ) =>
+                    {
+                        let subchannel = u64::from((trap_addr >> 16) & 7);
+                        let class = self.rd32(0x40_4200 + 4 * subchannel) & 0xffff;
+                        let before = self.rd32(0x41_9a3c);
+                        if class == 0xc1c0
+                            && trap_data == 0
+                            && before != u32::MAX
+                            && before >> 20 != 0xbad
+                        {
+                            self.wr32(0x41_9a3c, before & !0x14);
+                            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0258, before) };
+                        } else {
+                            unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0259, trap_data) };
+                        }
+                    }
                     _ => {}
                 }
                 self.wr32(0x40_0100, 0x10);
@@ -4721,13 +4853,31 @@ fn runlist_wait_loop(mut read_eng_rl: impl FnMut() -> u32, mut delay_1us: impl F
     false
 }
 
+/// Default TSG preempt wait, and the one used on the signed-PMU Pascal boards.
+const PREEMPT_WAIT_US: u32 = 50_000;
+const PREEMPT_WAIT_RUNNING_US: u32 = 2_000_000;
+
+/// How long a TSG preempt may wait, microseconds. Compute runs to a wait-for-idle boundary, so
+/// the preempt of a client killed inside a kernel completes only when that kernel ends. With
+/// the 50 ms default the caller went on to free the client's memory under the running kernel,
+/// PGRAPH never drained, and the runtime teardown ended in -5 with the module pinned (P5000,
+/// 2026-12-11: 0.7-1.2 s kernels, notes 0x4c4700de/df). A caller's own timeout always wins, and
+/// after one long wait has run out the short one is used so a dead engine cannot add up.
+const fn preempt_budget_us(requested: Option<u32>, signed_pascal: bool, stuck: bool) -> u32 {
+    match requested {
+        Some(us) => us,
+        None if signed_pascal && !stuck => PREEMPT_WAIT_RUNNING_US,
+        None => PREEMPT_WAIT_US,
+    }
+}
+
 #[inline]
 fn preempt_wait_loop(
     timeout_us: Option<u32>,
     mut read_preempt: impl FnMut() -> u32,
     mut delay_1us: impl FnMut(),
 ) -> NvStatus {
-    let budget = timeout_us.unwrap_or(50_000);
+    let budget = timeout_us.unwrap_or(PREEMPT_WAIT_US);
     let mut elapsed = 0u32;
     loop {
         let v = read_preempt();
@@ -4926,16 +5076,38 @@ impl Engine for LiveEngine {
     fn method_buffers_alloc(
         &mut self,
         _gpu: u32,
-        _group: u32,
+        group: u32,
     ) -> Result<[u64; RUNQUEUES], NvStatus> {
         let b0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         let b1 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
         self.pramin_zero(b0, 0x1000);
         self.pramin_zero(b1, 0x1000);
+        if self.arch_mode.is_pascal() && unsafe { nv_rs_legacy_vram_page_reuse() } {
+            let entry = GroupPages {
+                group,
+                pages: [b0, b1],
+            };
+            if let Some(slot) = self.group_pages.iter_mut().find(|slot| slot.pages[0] == 0) {
+                *slot = entry;
+            } else {
+                let _ = self.group_pages.push(entry);
+            }
+        }
         Ok([b0, b1])
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
+        // The trait passes no addresses, so they are kept per group at allocation.
+        if let Some(slot) = self
+            .group_pages
+            .iter_mut()
+            .find(|slot| slot.pages[0] != 0 && slot.group == group)
+        {
+            let pages = core::mem::replace(&mut slot.pages, [0; RUNQUEUES]);
+            for page in pages {
+                self.recycle_page(page);
+            }
+        }
         for slot in self.tsg_gr_ctxs.iter_mut() {
             if slot.active && slot.group_id == group {
                 slot.active = false;
@@ -4953,7 +5125,11 @@ impl Engine for LiveEngine {
         })
     }
 
-    fn instance_free(&mut self, _gpu: u32, _channel: u32, _instance: Instance) {}
+    fn instance_free(&mut self, _gpu: u32, _channel: u32, instance: Instance) {
+        if instance.aperture == Aperture::Video {
+            self.recycle_page(instance.address);
+        }
+    }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         self.pramin_depth += 1;
@@ -5415,11 +5591,16 @@ impl Engine for LiveEngine {
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
+            let budget =
+                preempt_budget_us(timeout_us, self.has_gp107_graphics(), self.preempt_stuck);
             let st = preempt_wait_loop(
-                timeout_us,
+                Some(budget),
                 || self.rd32(TSG_PREEMPT_REG),
                 || unsafe { nv_rs_os_busy_us(1) },
             );
+            if budget == PREEMPT_WAIT_RUNNING_US {
+                self.preempt_stuck = st != status::OK;
+            }
             self.flush_bus();
             return st;
         }
@@ -7220,6 +7401,14 @@ mod tests {
         let st_def = preempt_wait_loop(None, || 1 << 20, || def_sleeps += 1);
         assert_eq!(st_def, NvStatus(0x65));
         assert_eq!(def_sleeps, 50_000);
+    }
+
+    #[test]
+    fn preempt_budget_waits_for_a_running_kernel_once() {
+        assert_eq!(preempt_budget_us(None, true, false), 2_000_000);
+        assert_eq!(preempt_budget_us(None, true, true), 50_000);
+        assert_eq!(preempt_budget_us(None, false, false), 50_000);
+        assert_eq!(preempt_budget_us(Some(5_000), true, false), 5_000);
     }
 
     #[test]

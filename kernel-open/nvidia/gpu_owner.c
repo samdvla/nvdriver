@@ -210,7 +210,7 @@ size_t nv_rs_gp10x_mclk_p0_map_copy(u8 *out, size_t cap)
 }
 static unsigned int gp10x_fan_pmu = 0;
 module_param(gp10x_fan_pmu, uint, 0644);
-MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12; overridable per-BDF via gp10x_fan_pmu_map)");
+MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 / Quadro P5000 PMU fan curve control via unit 0x12 (0=off, 1=upload and load the VBIOS curve, 2=dry-run: build and log payloads in hex without sending to unit 0x12, 3=as 1 with the same fan speeds reached at 40/60/75 C; overridable per-BDF via gp10x_fan_pmu_map)");
 u32 nv_rs_gp10x_fan_pmu(void) { return READ_ONCE(gp10x_fan_pmu); }
 static char gp10x_fan_pmu_map[256] = "";
 module_param_string(gp10x_fan_pmu_map, gp10x_fan_pmu_map, sizeof(gp10x_fan_pmu_map), 0644);
@@ -231,11 +231,11 @@ size_t nv_rs_gp10x_fan_pmu_map_copy(u8 *out, size_t cap)
 }
 static unsigned int gp10x_thermal_trip_c = 0;
 module_param(gp10x_thermal_trip_c, uint, 0644);
-MODULE_PARM_DESC(gp10x_thermal_trip_c, "Global override for GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; e.g. 60 for idle testing; applies to all GP102 cards)");
+MODULE_PARM_DESC(gp10x_thermal_trip_c, "Global override for GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C, or 85C while gp104_mclk_p0_mhz runs the memory above its stock clock; e.g. 60 for idle testing; applies to all GP102 cards)");
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
 static unsigned int gp104_mclk_p0_mhz = 0;
 module_param(gp104_mclk_p0_mhz, uint, 0644);
-MODULE_PARM_DESC(gp104_mclk_p0_mhz, "Opt-in Quadro P5000 (10de:1bb0) P0 memory clock in MHz for gp10x_mclk_p0=3, read at every P8->P0 switch (0=traced 4513; 4513..5500 rounds down to a DRAMPLL step: 4513, 4779, 5044, 5310; anything else refuses the switch; other boards ignore it)");
+MODULE_PARM_DESC(gp104_mclk_p0_mhz, "Opt-in Quadro P5000 (10de:1bb0) P0 memory clock in MHz for gp10x_mclk_p0=3, read at every P8->P0 switch (0=traced 4513; 4513..6106 rounds down to a PLL step: 4513 4681 4779 4865 4957 5044 5151 5232 5310 5437 5508 5575 5724 5783 5841 6010 6058 6106; the VBIOS declares 5000 as the DRAM PLL maximum; anything else refuses the switch; other boards ignore it)");
 u32 nv_rs_gp104_mclk_p0_mhz(void) { return READ_ONCE(gp104_mclk_p0_mhz); }
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
@@ -680,6 +680,18 @@ static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
+static unsigned int legacy_vram_reserve_mb = 0;
+module_param(legacy_vram_reserve_mb, uint, 0444);
+MODULE_PARM_DESC(legacy_vram_reserve_mb, "Opt-in top-of-VRAM reserve in MiB on Maxwell/Pascal boards of 4 GiB and more (0=default 512; accepts 192..512, anything else is noted and ignored)");
+u32 nv_rs_legacy_vram_reserve_mb(void) { return legacy_vram_reserve_mb; }
+static bool legacy_vram_page_reuse = false;
+module_param(legacy_vram_page_reuse, bool, 0444);
+MODULE_PARM_DESC(legacy_vram_page_reuse, "Opt-in reuse of freed channel and group pages on Pascal once the internal VRAM arena is used up (0=never reuse, default)");
+bool nv_rs_legacy_vram_page_reuse(void) { return legacy_vram_page_reuse; }
+static unsigned int pascal_gr_parity = 0;
+module_param(pascal_gr_parity, uint, 0444);
+MODULE_PARM_DESC(pascal_gr_parity, "Opt-in GP102/GP104 graphics setup taken from a stock GP104 trace, bitmask (0=off): 1=handle compute method 0x0228 with data 0, 2=0x419f7c = 0x3c4 before the golden context save, 4=enable bits in 0x418800, 0x41be10 and 0x408804 before the golden context save");
+u32 nv_rs_pascal_gr_parity(void) { return pascal_gr_parity; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
 MODULE_PARM_DESC(vram_limit_mb_map, "Optional per-PCI-BDF downward VRAM ceiling in MiB, e.g. '0000:41:00.0=40960,42:00.0=0' (0=full detected hardware VRAM, #174)");
