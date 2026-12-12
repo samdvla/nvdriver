@@ -56,6 +56,8 @@ u32 nv_rs_gp10x_thermal_trip_c(void);
 u32 nv_rs_gp104_mclk_p0_mhz(void);
 u32 nv_rs_gp10x_boost3(void);
 size_t nv_rs_gp10x_boost3_map_copy(u8 *out, size_t cap);
+u32 nv_rs_gp104_gpc_mhz(void);
+size_t nv_rs_gp104_gpc_mhz_map_copy(u8 *out, size_t cap);
 u32 nv_rs_gp10x_boost3_inject_fault(void);
 bool nv_rs_gp10x_boost3_consume_inject_fault(u32 expected);
 size_t nv_rs_gp10x_boost3_inject_fault_map_copy(u8 *out, size_t cap, u32 *gen_out);

@@ -239,7 +239,7 @@ MODULE_PARM_DESC(gp104_mclk_p0_mhz, "Opt-in Quadro P5000 (10de:1bb0) P0 memory c
 u32 nv_rs_gp104_mclk_p0_mhz(void) { return READ_ONCE(gp104_mclk_p0_mhz); }
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
-MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) / GP104 1070 Ti (10de:1b82) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled; overridable per-BDF via gp10x_boost3_map)");
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) / GP104 1070 Ti (10de:1b82) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled; on a Quadro P5000 1 only adds the board power reading and a 180 W cap, no extra clock or voltage; overridable per-BDF via gp10x_boost3_map)");
 u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
 static char gp10x_boost3_map[256] = "";
 module_param_string(gp10x_boost3_map, gp10x_boost3_map, sizeof(gp10x_boost3_map), 0444);
@@ -255,6 +255,27 @@ size_t nv_rs_gp10x_boost3_map_copy(u8 *out, size_t cap)
         n = cap;
     for (i = 0; i < n; i++)
         out[i] = (u8)gp10x_boost3_map[i];
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+static unsigned int gp104_gpc_mhz = 0;
+module_param(gp104_gpc_mhz, uint, 0444);
+MODULE_PARM_DESC(gp104_gpc_mhz, "Opt-in Quadro P5000 (10de:1bb0) core clock in MHz above 1733 at the stock voltage, with gp104_runtime_boost=1 (0=stock; 1746..2000 rounds down to a 12.66 MHz step, highest 1987; outside the V/F curve NVIDIA set for the card; applied only with live power and temperature readings, steps down above 180 W; anything else stays at 1733)");
+u32 nv_rs_gp104_gpc_mhz(void) { return gp104_gpc_mhz; }
+static char gp104_gpc_mhz_map[256] = "";
+module_param_string(gp104_gpc_mhz_map, gp104_gpc_mhz_map, sizeof(gp104_gpc_mhz_map), 0444);
+MODULE_PARM_DESC(gp104_gpc_mhz_map, "Optional per-PCI-BDF gp104_gpc_mhz overrides, e.g. '0000:02:00.0=1784,0000:03:00.0=0' (absent entry uses gp104_gpc_mhz)");
+size_t nv_rs_gp104_gpc_mhz_map_copy(u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || cap == 0)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(gp104_gpc_mhz_map, sizeof(gp104_gpc_mhz_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++)
+        out[i] = (u8)gp104_gpc_mhz_map[i];
     kernel_param_unlock(THIS_MODULE);
     return n;
 }

@@ -24,7 +24,8 @@
 
 use super::{
     chip_arch::BootId,
-    gp104_mclk::PCI_ID_GTX_1070_TI,
+    gp104_core_oc,
+    gp104_mclk::{PCI_ID_GTX_1070_TI, PCI_ID_QUADRO_P5000},
     gp107_clock_domains::ClockDomains,
     gp107_clock_fll::{self, LUT_POINTS},
     gp107_clock_points::evaluated_point,
@@ -106,6 +107,13 @@ pub const fn power_policy_bounds(pci_id: u32) -> (u32, u32, u32) {
             GP104_MIN_POWER_LIMIT_MW,
             GP104_MAX_RATED_POWER_MW,
             GP104_MAX_POWER_LIMIT_MW,
+        )
+    } else if pci_id == PCI_ID_QUADRO_P5000 {
+        // VBIOS 86.04.69.00.20: min 90,000 / rated 180,000 / max 180,000 mW.
+        (
+            GP104_MIN_POWER_LIMIT_MW,
+            gp104_core_oc::POWER_LIMIT_MW,
+            gp104_core_oc::POWER_LIMIT_MW,
         )
     } else {
         (MIN_POWER_LIMIT_MW, MAX_RATED_POWER_MW, MAX_POWER_LIMIT_MW)
@@ -575,6 +583,9 @@ pub struct Ina3221Config {
     pub port: u32,
     pub addr_7bit: u8,
     pub shunt_mohm: [u32; 3],
+    /// Quadro P5000 topology, from the channel groups and six status reads of the stock driver:
+    /// board power = input 0 + input 2 + 58 mA; input 1 is a part of input 2.
+    pub p5000_inputs: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,6 +595,9 @@ pub struct Boost3VbiosConfig {
     pub rated_power_mw: u32,
     pub thermal_target_c: u32,
     pub ina3221: Ina3221Config,
+    /// Steps above the rated clock stay at the stock voltage (`gp104_core_oc`, Quadro P5000)
+    /// instead of climbing the curve with more voltage.
+    pub fixed_voltage: bool,
 }
 
 fn read_u16(bytes: &[u8], off: usize) -> Option<u16> {
@@ -610,8 +624,12 @@ fn read_i32(bytes: &[u8], off: usize) -> Option<i32> {
 /// I2C_DEVICE slot 0 = INA3221 8-bit 0x80, flags 0x0c28, port 2; PWR_DEVICE slot 0 = INA3221
 /// shunts 5/2/2 mOhm, config 0x7407, maskEnable 2), `CLK_LOAD` sub 4 arg 4 (L808734),
 /// `VFE_EQU_MONITOR_SET` slot 0 = eq 0 type 2 (L816969) and `VFE_EQU_MONITOR_GET` (L817390).
+///
+/// The Quadro P5000 (`10de:1bb0`) is in scope for its power reading and the fixed-voltage steps
+/// of `gp104_core_oc` only. Its stock trace has the same I2C_DEVICE and PWR_DEVICE records (INA3221
+/// 0x80 on port 2, shunts 5/5/2 mOhm), `CLK_LOAD` sub 4 arg 4 and VFE monitor requests.
 pub const fn gp104_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
-    if pci_id != PCI_ID_GTX_1070_TI {
+    if pci_id != PCI_ID_GTX_1070_TI && pci_id != PCI_ID_QUADRO_P5000 {
         return false;
     }
     let id = BootId::decode(boot0, 0);
@@ -829,6 +847,7 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
             port: drive_port,
             addr_7bit,
             shunt_mohm,
+            p5000_inputs: false,
         });
     }
     Err(Boost3Refusal::Ina3221Vbios)
@@ -850,13 +869,22 @@ impl Boost3VbiosConfig {
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf)?;
         let rated_power_mw = parse_rated_power_mw(rom, perf, pci_id)?;
         let thermal_target_c = parse_thermal_target_c(rom, perf)?;
-        let ina3221 = parse_ina3221_vbios(rom, perf)?;
+        let mut ina3221 = parse_ina3221_vbios(rom, perf)?;
+        let p5000 = pci_id == PCI_ID_QUADRO_P5000;
+        if p5000 {
+            // The input roles were read for this sensor layout; any other is not known.
+            if ina3221.shunt_mohm != [5, 5, 2] {
+                return Err(Boost3Refusal::Ina3221Vbios);
+            }
+            ina3221.p5000_inputs = true;
+        }
         Ok(Self {
             factory_delta_khz,
             rel_vfe_idx,
             rated_power_mw,
             thermal_target_c,
             ina3221,
+            fixed_voltage: p5000,
         })
     }
 }
@@ -1070,7 +1098,7 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
     let mut total_mw = 0u32;
     let mut valid_bus = false;
     for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
-        if mohm == 0 {
+        if mohm == 0 || (cfg.p5000_inputs && ch == 1) {
             continue;
         }
         let base = 0x10 + ch * 0x60;
@@ -1088,8 +1116,14 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
         ]);
         if (9_000_000..=15_000_000).contains(&volt_uv) {
             valid_bus = true;
+        } else if cfg.p5000_inputs {
+            // Both board inputs must be live: one alone would read far too low.
+            return None;
         }
         total_mw = total_mw.saturating_add(pwrmw);
+    }
+    if cfg.p5000_inputs {
+        total_mw = total_mw.saturating_add(gp104_core_oc::BOARD_POWER_OFFSET_MW);
     }
     if valid_bus && (5_000..=500_000).contains(&total_mw) {
         Some(total_mw)
@@ -1151,6 +1185,31 @@ impl Boost3Ladder {
             }
         }
         best
+    }
+
+    /// Fixed-voltage ladder (`gp104_core_oc`): the rated point, then FLL steps up to the target
+    /// at the stock voltage. Length 1 (no step) without a target or when the live rated point
+    /// is not the stock one.
+    pub fn populate_fixed_voltage(
+        &mut self,
+        fll: &[u8],
+        rated: OperatingPoint,
+        target_gpc2_mhz: Option<u16>,
+    ) -> Result<usize, NvStatus> {
+        self.points[0] = rated;
+        self.len = 1;
+        let Some(target) = target_gpc2_mhz else {
+            return Ok(1);
+        };
+        let scale = gp107_clock_fll::frequency_scale(fll, GPC2CLK, None)?;
+        while self.len < MAX_LADDER_POINTS {
+            let Some(point) = gp104_core_oc::step_point(rated, scale, self.len, target) else {
+                break;
+            };
+            self.points[self.len] = point;
+            self.len += 1;
+        }
+        Ok(self.len)
     }
 
     /// Populate ladder in-place from the live PMU-evaluated `CLK class 0x05` status surface.
@@ -1471,6 +1530,70 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    /// Status rows of the stock driver's own reads on the P5000 (raw inputs, then the total it
+    /// computed): lines 2050669, 2116744, 2119098, 5230776, 5297203 and 5299574 of the trace.
+    #[test]
+    fn p5000_board_power_matches_the_stock_totals() {
+        let cfg = Ina3221Config {
+            port: 2,
+            addr_7bit: 0x40,
+            shunt_mohm: [5, 5, 2],
+            p5000_inputs: true,
+        };
+        let status = |inputs: [u32; 3], uv: [u32; 3]| {
+            let mut s = std::vec![0u8; PMGR_PWR_CHANNEL_STATUS_BYTES];
+            for ch in 0..3 {
+                let b = 0x10 + ch * 0x60;
+                s[b + 0x0c..b + 0x10].copy_from_slice(&inputs[ch].to_le_bytes());
+                s[b + 0x14..b + 0x18].copy_from_slice(&uv[ch].to_le_bytes());
+            }
+            s
+        };
+        let volts = [12_080_000, 12_140_000, 12_140_000];
+        for (inputs, total) in [
+            ([24_643u32, 3_981, 17_973], 43_319u32),
+            ([24_836, 3_957, 89_693], 115_228),
+            ([26_269, 4_175, 22_345], 49_316),
+            ([24_643, 4_080, 18_228], 43_572),
+            ([24_643, 4_175, 21_859], 47_205),
+            ([26_189, 4_175, 22_345], 49_235),
+        ] {
+            let mw = parse_pmgr_channel_status_mw(cfg, &status(inputs, volts)).unwrap();
+            assert!(mw.abs_diff(total) <= 10, "{mw} {total}");
+        }
+        // A dead board input is no reading at all, not a low one.
+        for ch in [0, 2] {
+            let mut uv = volts;
+            uv[ch] = 0;
+            let s = status([24_643, 3_981, 17_973], uv);
+            assert_eq!(parse_pmgr_channel_status_mw(cfg, &s), None);
+        }
+    }
+
+    #[test]
+    fn p5000_is_in_scope_with_its_own_power_bounds() {
+        assert!(gp104_boost3_in_scope(0x1340_00a1, PCI_ID_QUADRO_P5000));
+        assert!(!gp104_boost3_in_scope(0x1320_00a1, PCI_ID_QUADRO_P5000));
+        assert_eq!(
+            power_policy_bounds(PCI_ID_QUADRO_P5000),
+            (90_000, 180_000, 180_000)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the Quadro P5000 PROM dump"]
+    fn p5000_prom_parses_for_the_power_path() {
+        let prom = std::fs::read(std::env::var_os("P5000_PROM_ROM").unwrap()).unwrap();
+        let mut rom = std::vec![0u8; prom.len()];
+        let len = super::super::gp107_voltage::assemble_prom_image(&prom, &mut rom).unwrap();
+        let cfg =
+            Boost3VbiosConfig::from_rom(&rom[..len], 0x1340_00a1, PCI_ID_QUADRO_P5000).unwrap();
+        assert!(cfg.fixed_voltage && cfg.ina3221.p5000_inputs);
+        assert_eq!((cfg.rated_power_mw, cfg.thermal_target_c), (180_000, 83));
+        assert_eq!((cfg.ina3221.port, cfg.ina3221.addr_7bit), (2, 0x40));
+        assert_eq!(cfg.factory_delta_khz, 0);
+    }
 
     #[test]
     fn scope_guard_accepts_only_gp102_1080ti() {
@@ -1990,6 +2113,7 @@ mod tests {
             port: 2,
             addr_7bit: 0x40,
             shunt_mohm: [5, 5, 5],
+            p5000_inputs: false,
         };
         let mut status = std::vec![0u8; PMGR_PWR_CHANNEL_STATUS_BYTES];
         init_pmgr_channel_status_request(cfg, &mut status).unwrap();
@@ -2145,6 +2269,7 @@ mod tests {
                 port: 2,
                 addr_7bit: 0x40,
                 shunt_mohm: [5, 5, 5],
+                p5000_inputs: false,
             }
         );
 
@@ -2342,6 +2467,7 @@ mod tests {
             port: 2,
             addr_7bit: 0x40,
             shunt_mohm: [5, 5, 5],
+            p5000_inputs: false,
         };
         let mut i2c = std::vec![0u8; PMGR_I2C_DEVICE_BYTES];
         serialize_pmgr_i2c_device_group(cfg, &mut i2c).unwrap();

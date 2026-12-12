@@ -80,6 +80,15 @@ pub struct FllScale {
 }
 
 impl FllScale {
+    /// The GP10x GPC2CLK table scale (405 MHz / 16), as `frequency_scale` reads it.
+    #[cfg(test)]
+    pub(crate) const fn gp10x_gpc2_for_tests() -> Self {
+        Self {
+            reference_mhz: 405,
+            divisor: 16,
+        }
+    }
+
     pub fn coefficient_mhz(self, coefficient: u16) -> u32 {
         (u64::from(coefficient) * u64::from(self.reference_mhz) / u64::from(self.divisor)) as u32
     }
