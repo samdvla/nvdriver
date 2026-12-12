@@ -233,6 +233,10 @@ static unsigned int gp10x_thermal_trip_c = 0;
 module_param(gp10x_thermal_trip_c, uint, 0644);
 MODULE_PARM_DESC(gp10x_thermal_trip_c, "Global override for GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; e.g. 60 for idle testing; applies to all GP102 cards)");
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
+static unsigned int gp104_mclk_p0_mhz = 0;
+module_param(gp104_mclk_p0_mhz, uint, 0644);
+MODULE_PARM_DESC(gp104_mclk_p0_mhz, "Opt-in Quadro P5000 (10de:1bb0) P0 memory clock in MHz for gp10x_mclk_p0=3, read at every P8->P0 switch (0=traced 4513; 4513..5500 rounds down to a DRAMPLL step: 4513, 4779, 5044, 5310; anything else refuses the switch; other boards ignore it)");
+u32 nv_rs_gp104_mclk_p0_mhz(void) { return READ_ONCE(gp104_mclk_p0_mhz); }
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
 MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) / GP104 1070 Ti (10de:1b82) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled; overridable per-BDF via gp10x_boost3_map)");

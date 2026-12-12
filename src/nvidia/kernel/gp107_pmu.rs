@@ -102,6 +102,8 @@ unsafe extern "C" {
         surface_offset: u32, data: *const u8, len: usize,
     );
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
+    fn nv_rs_gp104_mclk_p0_mhz() -> u32;
+    fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
     fn nv_rs_gp10x_boost3_consume_inject_fault(expected: u32) -> bool;
     fn nv_rs_runtime_set_fast_tick(pci: *mut c_void, fast: bool);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -3041,6 +3043,7 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
         seq_buf: &mut ImageBuffer,
         steps: &[gp104_mclk::Step],
+        dram_coeff: u32,
     ) -> Result<(), NvStatus> {
         use gp104_mclk::Step;
         let board = gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?)
@@ -3080,6 +3083,24 @@ impl ClockHardware {
                         gp104_mclk::patch_pad_cal(dst, |reg| {
                             gp104_mclk::PAD_CAL_REGS.iter().position(|&r| r == reg).map(|i| pad[i])
                         })?;
+                        Some(script.len())
+                    })?;
+                    Self::run_seq_words_in(seq_buf, io, transport, n, id)?;
+                }
+                Step::SeqPadDram(script, id) => {
+                    let mut pad = [0u32; 4];
+                    for (slot, &reg) in pad.iter_mut().zip(gp104_mclk::PAD_CAL_REGS.iter()) {
+                        *slot = io.register(reg)?;
+                    }
+                    let n = Self::write_seq_words_in(seq_buf, |w| {
+                        let dst = w.get_mut(..script.len())?;
+                        for (d, &s) in dst.iter_mut().zip(script) {
+                            *d = core::hint::black_box(s);
+                        }
+                        gp104_mclk::patch_pad_cal(dst, |reg| {
+                            gp104_mclk::PAD_CAL_REGS.iter().position(|&r| r == reg).map(|i| pad[i])
+                        })?;
+                        gp104_mclk::patch_drampll(dst, dram_coeff)?;
                         Some(script.len())
                     })?;
                     Self::run_seq_words_in(seq_buf, io, transport, n, id)?;
@@ -3133,6 +3154,110 @@ impl ClockHardware {
         }
         io.note(0x4c47_0241, 0xffff);
         Ok(())
+    }
+
+    /// Picks the P8 -> P0 steps for a board at its traced P8 entry state: the traced `up`, or
+    /// `up_dram` with the DRAMPLL coefficient for `gp104_mclk_p0_mhz` (read at every switch).
+    /// `Ok(None)` refuses the switch before any write (note 0x4c470243 = 5 out-of-range request,
+    /// 6 the DRAMPLL is not at the traced P0 coefficient). Note 0x4c470246 = selected clock in
+    /// MHz | DRAMPLL N << 24.
+    #[inline(never)]
+    fn select_gp104_up(
+        io: &mut PmuIo<'_, '_>,
+        board: &'static gp104_mclk::Board,
+    ) -> Result<Option<(&'static [gp104_mclk::Step], u32)>, NvStatus> {
+        let (Some(up_dram), Some(traced)) = (board.up_dram, board.p0_drampll) else {
+            return Ok(Some((board.up, 0)));
+        };
+        let current = io.register(0x0013_2004)?;
+        if current != traced {
+            io.note(0x4c47_0244, current);
+            io.note(0x4c47_0243, 6);
+            return Ok(None);
+        }
+        match gp104_mclk::p5000_mclk_request(unsafe { nv_rs_gp104_mclk_p0_mhz() }) {
+            gp104_mclk::MclkRequest::Traced => Ok(Some((board.up, 0))),
+            gp104_mclk::MclkRequest::DramPll { coeff, khz } => {
+                io.note(0x4c47_0246, (khz / 1000) | (((coeff >> 8) & 0xff) << 24));
+                Ok(Some((up_dram, coeff)))
+            }
+            gp104_mclk::MclkRequest::Refused => {
+                io.note(0x4c47_0243, 5);
+                Ok(None)
+            }
+        }
+    }
+
+    /// After a completed P0 -> P8 on a board with a traced P0 DRAMPLL coefficient: put that
+    /// coefficient back if a `gp104_mclk_p0_mhz` switch changed it, only while the DRAMPLL is
+    /// off (`0x132000` bit 0 clear, as the scripts write it), so the next stock or traced load
+    /// finds the traced value. Note 0x4c470249 = the replaced coefficient.
+    #[inline(never)]
+    fn restore_p0_drampll(
+        io: &mut PmuIo<'_, '_>,
+        board: &'static gp104_mclk::Board,
+    ) -> Result<(), NvStatus> {
+        let Some(traced) = board.p0_drampll else {
+            return Ok(());
+        };
+        let current = io.register(0x0013_2004)?;
+        if current == traced {
+            return Ok(());
+        }
+        if io.register(0x0013_2000)? & 1 != 0 {
+            io.note(0x4c47_0249, 0xdead_0000 | (current & 0xffff));
+            return Err(INVALID_STATE);
+        }
+        io.write_register(0x0013_2004, traced)?;
+        io.note(0x4c47_0249, current);
+        if io.register(0x0013_2004)? != traced {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    /// Opt-in `gddr5x_timing_profile` on the GP104 MCLK path, right after a completed
+    /// P8 -> P0: the first-open path that applies it on other boards is not reached on the
+    /// signed-PMU runtime path, and at P8 it would be overwritten by the P8 -> P0 script.
+    /// Note 0x4c470247 = profile << 24 | from_t0 << 16 | to_t0 << 8, 0x4c470248 =
+    /// from_t1 << 8 | to_t1; a refusal notes 0x4c470247 = 0xe0000000 | profile << 24 | reason.
+    /// Never fails the switch: on any error the P0 timings stay as traced (or are rolled back).
+    #[inline(never)]
+    fn apply_p0_timing_profile(io: &mut PmuIo<'_, '_>) {
+        use nv_rs_core::gpu::gddr5x_timings::{apply_profile, Gddr5xTimingError as E};
+        let profile = crate::adapter_start::effective_gddr5x_timing_profile(io.aperture.guard.pci_token());
+        if profile.target_t0_t1().is_none() {
+            return;
+        }
+        let tag = profile.as_u32() << 24;
+        match apply_profile(io, profile) {
+            Ok(o) => {
+                io.note(0x4c47_0247, tag | (u32::from(o.from_t0) << 16) | (u32::from(o.to_t0) << 8));
+                io.note(0x4c47_0248, (u32::from(o.from_t1) << 8) | u32::from(o.to_t1));
+                unsafe {
+                    nv_rs_gddr5x_timing_log(
+                        o.profile.as_u32(),
+                        u32::from(o.from_t0),
+                        u32::from(o.to_t0),
+                        u32::from(o.from_t1),
+                        u32::from(o.to_t1),
+                    );
+                }
+            }
+            Err(err) => {
+                let reason = match err {
+                    E::UnsupportedSilicon { .. } => 1,
+                    E::NotGddr5x { .. } => 2,
+                    E::PriFault { .. } => 3,
+                    E::UnsafeRefreshOrTrfc { .. } => 4,
+                    E::OutOfBounds { .. } => 5,
+                    E::ReadbackMismatch { .. } => 6,
+                    E::RollbackFailed { .. } => 7,
+                    _ => 0xf,
+                };
+                io.note(0x4c47_0247, 0xe000_0000 | tag | reason);
+            }
+        }
     }
 
     /// Scope of the MCLK switch, cached after the first conclusive answer. `Ok(false)` is a
@@ -3220,8 +3345,17 @@ impl ClockHardware {
                 io.note(0x4c47_0243, 4);
                 return Ok(());
             };
+            let mut dram_coeff = 0u32;
             let steps: &[gp104_mclk::Step] = match Self::log_mclk_snapshot(io, 0x0400) {
-                Some((r00, r24, cnt)) if gp104_mclk::p8_entry_state_ok(r00, r24, cnt) => board.up,
+                Some((r00, r24, cnt)) if gp104_mclk::p8_entry_state_ok(r00, r24, cnt) => {
+                    match Self::select_gp104_up(io, board)? {
+                        Some((steps, coeff)) => {
+                            dram_coeff = coeff;
+                            steps
+                        }
+                        None => return Ok(()),
+                    }
+                }
                 Some((r00, r24, cnt))
                     if board.cold_up.is_some() && gp104_mclk::cold_entry_state_ok(r00, r24, cnt) =>
                 {
@@ -3242,9 +3376,18 @@ impl ClockHardware {
                 }
             };
             self.mclk_touched = true;
-            let res = Self::run_gp104_steps(io, transport, self.seq_buf.as_mut().ok_or(INVALID_STATE)?, steps);
+            let res = Self::run_gp104_steps(
+                io,
+                transport,
+                self.seq_buf.as_mut().ok_or(INVALID_STATE)?,
+                steps,
+                dram_coeff,
+            );
             if res.is_ok() {
                 self.mclk_p0_active = true;
+                // The opt-in GDDR5X timing profile goes on top of the P0 timings the
+                // P8 -> P0 script just wrote; the P0 -> P5 script rewrites both words.
+                Self::apply_p0_timing_profile(io);
             } else if let Err(err) = res {
                 io.note(0x4c47_01df, err.0 | 0x0400_0000);
             }
@@ -3324,11 +3467,12 @@ impl ClockHardware {
             return Ok(());
         }
         if active_subp0 == gp104_mclk::SCOPE_TAG {
-            let down = match gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?) {
-                Some(board) => board.down,
+            let board = match gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?) {
+                Some(board) => board,
                 None => return Err(NvStatus::NOT_SUPPORTED),
             };
-            let res = Self::run_gp104_steps(io, transport, seq_buf, down);
+            let res = Self::run_gp104_steps(io, transport, seq_buf, board.down, 0)
+                .and_then(|()| Self::restore_p0_drampll(io, board));
             match res {
                 Ok(()) => {
                     *mclk_p0_active = false;

@@ -85,6 +85,9 @@ pub enum Step {
     SeqPad(&'static [u32], u32),
     /// GDDR5X training pattern RAM in the GP102 ten-write order: `(pattern byte, word)` per entry.
     TrainingPatternsX(&'static [(u32, u32)]),
+    /// Like `SeqPad`, and the script's single DRAMPLL coefficient write (`0x132004`) takes the
+    /// coefficient chosen for this switch (`patch_drampll`, `p5000_mclk_request`).
+    SeqPadDram(&'static [u32], u32),
 }
 
 const W137300: Step = Step::Write(0x0013_7300, 0x2000_0103);
@@ -1146,6 +1149,12 @@ pub struct Board {
     pub down: &'static [Step],
     /// Steps from a power-on card (no stock load this boot); `None` when not traced yet.
     pub cold_up: Option<&'static [Step]>,
+    /// `up` with the DRAMPLL coefficient written in the P8 -> P0 script (`Step::SeqPadDram`),
+    /// for an opt-in P0 memory clock other than the traced one; `None` = traced clock only.
+    pub up_dram: Option<&'static [Step]>,
+    /// The traced P0 DRAMPLL coefficient (`0x132004`) this board's `up` relies on and that the
+    /// driver puts back at P8 after a switch with another coefficient.
+    pub p0_drampll: Option<u32>,
 }
 
 impl Board {
@@ -1166,6 +1175,8 @@ pub const BOARDS: [Board; 3] = [
         up: &UP_P8_TO_P0,
         down: &DOWN_P0_TO_P8,
         cold_up: Some(&UP_COLD_P8_TO_P0),
+        up_dram: None,
+        p0_drampll: None,
     },
     Board {
         pci_id: PCI_ID_GTX_1080,
@@ -1174,6 +1185,8 @@ pub const BOARDS: [Board; 3] = [
         up: &UP_P8_TO_P0_GTX_1080,
         down: &DOWN_P0_TO_P8_GTX_1080,
         cold_up: Some(&UP_COLD_P8_TO_P0_GTX_1080),
+        up_dram: None,
+        p0_drampll: None,
     },
     Board {
         pci_id: PCI_ID_QUADRO_P5000,
@@ -1182,6 +1195,8 @@ pub const BOARDS: [Board; 3] = [
         up: &UP_P8_TO_P0_QUADRO_P5000,
         down: &DOWN_P0_TO_P8_QUADRO_P5000,
         cold_up: None,
+        up_dram: Some(&UP_P8_TO_P0_QUADRO_P5000_DRAMPLL),
+        p0_drampll: Some(P5000_DRAMPLL_P0),
     },
 ];
 
@@ -1665,6 +1680,187 @@ pub const DOWN_P0_TO_P8_QUADRO_P5000: [Step; 18] = [
     Step::Write(0x0013_7270, 0x8710_0003),
 ];
 
+// ---------------------------------------------------------------------------------------------
+// Quadro P5000 opt-in P0 memory clock (`gp104_mclk_p0_mhz`).
+//
+// Clock encoding (formula as decoded by `gp10x_mclk_p0::mclk_khz`, nvgpu gp106 `clk_gp106.c`):
+// - REFMPLL `0x132024`: M = bits 7:0, N = bits 15:8, PL = bits 21:16; `0x132034` bits 15:0 are
+//   a signed fraction of N in 1/4096 (every traced P8/P5/P0 word holds 0x1000 = +1.0).
+//   f_ref = 27 MHz * (N + frac / 4096) / (M * PL).
+// - DRAMPLL `0x132004`: same M / N / PL fields, f = f_ref * N / (M * PL); the DRAM runs from it
+//   when `0x1373f0 & 3 == 2` (P0), from REFMPLL when it is 1 (P8, P5).
+// - Checked against every traced table: P8 0x43b01 = 405.0, P5 0x23b01 = 810.0, P5000 P0
+//   0x63a01 x 0x11101 = 265.5 * 17 = 4513.5 (stock nvidia-smi 4513), GP102 0x53201 x 0x11401 =
+//   275.4 * 20 = 5508 (`gp10x_mclk_p0` tests), GTX 1070 Ti 0x53401 x 0x10e01 = 286.2 * 14 =
+//   4006.8 (table: 4006). Not explained: the GTX 1080's final step uses the same 0x63a01 /
+//   0x11101 words as the P5000 with `0x132000` bit 17 set (0x98030001), which this formula
+//   decodes to 4513.5, not the 5005 MHz its table states; that path is not traced here and is
+//   not used.
+//
+// What changes: ONLY the DRAMPLL N, written into the P8 -> P0 script at the place where the
+// P5000's own cold-load P8 -> P0 script writes it (`0x132000 = 0x98010000`, `0x132004`,
+// `0x132000 = 0x98010001`; P5000 trace line 897863, script at 898145; the GTX 1070 Ti and GTX
+// 1080 scripts write it at the same place). REFMPLL stays as traced, because `0x132030` bits
+// 15:0 and `0x132034` bits 31:16 change with the REFMPLL operating point in every trace and
+// cannot be derived. DRAMPLL N = 17, 18, 19, 20 gives 4513.5, 4779.0, 5044.5, 5310.0 MHz
+// (+0, +5.9, +11.8, +17.6 %); the GP102 trace already runs a DRAMPLL at x20 (5508 MHz).
+//
+// Left as traced (cycle counts recorded for 4513.5 MHz): the FBPA timing words 0x9a0248 /
+// 0x24c / 0x290..0x2a8 / 0x300 / 0x330..0x354 / 0x1f30, the FBIO P0 bank, `0x900050 = 0x50`.
+// The P5000 and GTX 1080 P0 words differ in 0x9a0290 (0x123a7f2f vs 0x13408a33) and 0x9a0340
+// (0x740 vs 0x800) by close to the clock ratio, so those fields are clock cycles: at a higher
+// clock the same counts are proportionally shorter in time. That is what a memory overclock
+// without a timing change does; it is the reason for the memory test at every step. Training
+// (part of the script) re-runs at the new clock and is checked after the script.
+// ---------------------------------------------------------------------------------------------
+
+/// Traced P5000 P0 DRAMPLL coefficient (`0x132004`, read before every traced P8 -> P0).
+pub const P5000_DRAMPLL_P0: u32 = 0x0001_1101;
+/// Traced P5000 P0 REFMPLL output (`0x132024 = 0x00063a01`, `0x132034 = 0x0c3a1000`).
+pub const P5000_REFMPLL_P0_KHZ: u32 = 265_500;
+/// Accepted `gp104_mclk_p0_mhz` range for the P5000 (0 = the traced clock).
+pub const P5000_MCLK_REQ_MIN_MHZ: u32 = 4_513;
+pub const P5000_MCLK_REQ_MAX_MHZ: u32 = 5_500;
+/// DRAMPLL N range used: 17 is the traced value; 20 is the highest that stays at or below
+/// `P5000_MCLK_REQ_MAX_MHZ`.
+pub const P5000_DRAMPLL_N_MIN: u32 = 17;
+pub const P5000_DRAMPLL_N_MAX: u32 = 20;
+
+/// What a `gp104_mclk_p0_mhz` request means for the P5000.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MclkRequest {
+    /// 0: the traced switch, unchanged.
+    Traced,
+    /// DRAMPLL coefficient for `0x132004` and the resulting memory clock in kHz.
+    DramPll { coeff: u32, khz: u32 },
+    /// Outside 4513..=5500 MHz: refuse the switch (memory stays at its boot clock).
+    Refused,
+}
+
+/// Rounds the request down to the next DRAMPLL step (265.5 MHz) at or below it.
+pub const fn p5000_mclk_request(mhz: u32) -> MclkRequest {
+    if mhz == 0 {
+        return MclkRequest::Traced;
+    }
+    if mhz < P5000_MCLK_REQ_MIN_MHZ || mhz > P5000_MCLK_REQ_MAX_MHZ {
+        return MclkRequest::Refused;
+    }
+    // +500 kHz so that the nominal figures (4513, 4779, 5044, 5310) land on their step.
+    let n = (mhz * 1000 + 500) / P5000_REFMPLL_P0_KHZ;
+    if n < P5000_DRAMPLL_N_MIN || n > P5000_DRAMPLL_N_MAX {
+        return MclkRequest::Refused;
+    }
+    MclkRequest::DramPll {
+        coeff: 0x0001_0001 | (n << 8),
+        khz: P5000_REFMPLL_P0_KHZ * n,
+    }
+}
+
+/// A DRAMPLL coefficient this module may write: M = 1, PL = 1, N in the P5000 range.
+pub const fn p5000_drampll_ok(coeff: u32) -> bool {
+    let n = (coeff >> 8) & 0xff;
+    coeff & 0xffc0_00ff == 0x0000_0001
+        && (coeff >> 16) & 0x3f == 1
+        && n >= P5000_DRAMPLL_N_MIN
+        && n <= P5000_DRAMPLL_N_MAX
+}
+
+/// Sets the value of the script's only `0x132004` write. `None` if the script is malformed,
+/// has no or more than one such write, or `coeff` is not a P5000 coefficient.
+pub fn patch_drampll(words: &mut [u32], coeff: u32) -> Option<()> {
+    if !p5000_drampll_ok(coeff) {
+        return None;
+    }
+    let mut at = None;
+    let mut i = 0usize;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return None;
+        }
+        if words[i] & 0xffff == 0x0021 {
+            let mut k = i + 1;
+            while k + 1 < i + n {
+                if words[k] == 0x0013_2004 {
+                    if at.is_some() {
+                        return None;
+                    }
+                    at = Some(k + 1);
+                }
+                k += 2;
+            }
+        }
+        i += n;
+    }
+    words[at?] = coeff;
+    Some(())
+}
+
+/// `SEQ_P5000_P8_TO_P0` with `0x132004 = P5000_DRAMPLL_P0` inserted between
+/// `0x132000 = 0x98010000` and `0x132000 = 0x98010001`, where the P5000 cold-load script has it.
+const fn insert_drampll_write(src: &[u32; 283]) -> [u32; 285] {
+    let mut out = [0u32; 285];
+    let mut i = 0usize;
+    let mut o = 0usize;
+    let mut done = false;
+    while i < src.len() {
+        let hdr = src[i];
+        let n = (hdr >> 16) as usize;
+        assert!(n != 0 && i + n <= src.len());
+        let mut at = 0usize;
+        if !done && hdr & 0xffff == 0x0021 {
+            let mut k = i + 1;
+            while k + 3 < i + n {
+                if src[k] == 0x0013_2000
+                    && src[k + 1] == 0x9801_0000
+                    && src[k + 2] == 0x0013_2000
+                    && src[k + 3] == 0x9801_0001
+                {
+                    at = k + 2;
+                }
+                k += 2;
+            }
+        }
+        if at != 0 {
+            out[o] = hdr + (2 << 16);
+            o += 1;
+            let mut k = i + 1;
+            while k < i + n {
+                if k == at {
+                    out[o] = 0x0013_2004;
+                    out[o + 1] = P5000_DRAMPLL_P0;
+                    o += 2;
+                }
+                out[o] = src[k];
+                o += 1;
+                k += 1;
+            }
+            done = true;
+        } else {
+            let mut k = i;
+            while k < i + n {
+                out[o] = src[k];
+                o += 1;
+                k += 1;
+            }
+        }
+        i += n;
+    }
+    assert!(done && o == 285);
+    out
+}
+
+/// P8 -> P0 script carrying a DRAMPLL write (value patched per switch by `patch_drampll`).
+pub const SEQ_P5000_P8_TO_P0_DRAMPLL: [u32; 285] = insert_drampll_write(&SEQ_P5000_P8_TO_P0);
+
+/// `UP_P8_TO_P0_QUADRO_P5000` with the DRAMPLL-carrying P8 -> P0 script; every other step as
+/// traced.
+pub const UP_P8_TO_P0_QUADRO_P5000_DRAMPLL: [Step; 17] = {
+    let mut steps = UP_P8_TO_P0_QUADRO_P5000;
+    steps[12] = Step::SeqPadDram(&SEQ_P5000_P8_TO_P0_DRAMPLL, 0x65);
+    steps
+};
+
 /// Headless Quadro P5000 `SEQ_P5000_P8_RETRAIN`: P8 (405 MHz) retrain ahead of the P8 -> P0 switch.
 ///
 /// Evidence class: original-driver mmiotrace observation (P5000 stock 580.173.02
@@ -2111,5 +2307,156 @@ mod p5000_tests {
         // The P8 entry guard is the one the stock driver read before every P5000 P8 -> P0.
         assert!(p8_entry_state_ok(0x9801_0002, 0x0004_3b01, 405_000));
         assert!(!cold_entry_state_ok(0x9801_0002, 0x0004_3b01, 405_000));
+    }
+
+    #[test]
+    fn clock_formula_reproduces_every_traced_table() {
+        // REFMPLL from the scripts in this file, DRAMPLL as the stock driver read or wrote it.
+        let refm = |s: &[u32]| {
+            (
+                last_write(s, 0x0013_2024).unwrap(),
+                last_write(s, 0x0013_2034).unwrap(),
+            )
+        };
+        let (r, sdm) = refm(&SEQ_P5000_P8_TO_P0);
+        assert_eq!(mclk_khz(2, r, sdm, P5000_DRAMPLL_P0), Some(4_513_500));
+        let (r, sdm) = refm(&SEQ_P5000_P0_TO_P5);
+        assert_eq!(mclk_khz(1, r, sdm, 0), Some(810_000));
+        // GTX 1070 Ti P0: 286.2 MHz * 14 (table: 4006 MHz).
+        let (r, sdm) = refm(&SEQ_P8_TO_P0);
+        assert_eq!(
+            mclk_khz(2, r, sdm, last_write(&SEQ_P8_TO_P0, 0x0013_2004).unwrap()),
+            Some(4_006_800)
+        );
+        // GTX 1080 step A: 275.4 MHz * 18. Step B: same words as the P5000 (bit 17 of
+        // 0x132000 set), which this formula does not turn into the table's 5005 MHz.
+        let (r, sdm) = refm(&SEQ_1080_P8_TO_P0_A);
+        assert_eq!(
+            mclk_khz(
+                2,
+                r,
+                sdm,
+                last_write(&SEQ_1080_P8_TO_P0_A, 0x0013_2004).unwrap()
+            ),
+            Some(4_957_200)
+        );
+        let (r, sdm) = refm(&SEQ_1080_P8_TO_P0_B);
+        assert_eq!(
+            mclk_khz(
+                2,
+                r,
+                sdm,
+                last_write(&SEQ_1080_P8_TO_P0_B, 0x0013_2004).unwrap()
+            ),
+            Some(4_513_500)
+        );
+        // P8 entry (REFMPLL 405 MHz with the SDM word the stock driver read).
+        assert_eq!(mclk_khz(1, P8_ENTRY_REFMPLL, 0x0667_1000, 0), Some(405_000));
+    }
+
+    #[test]
+    fn mclk_request_maps_to_drampll_steps() {
+        assert_eq!(p5000_mclk_request(0), MclkRequest::Traced);
+        for bad in [1, 4_000, 4_512, 5_501, 9_999, u32::MAX / 1000] {
+            assert_eq!(p5000_mclk_request(bad), MclkRequest::Refused, "{bad}");
+        }
+        let step = |mhz| match p5000_mclk_request(mhz) {
+            MclkRequest::DramPll { coeff, khz } => (coeff, khz),
+            other => panic!("{mhz}: {other:?}"),
+        };
+        assert_eq!(step(4_513), (P5000_DRAMPLL_P0, 4_513_500));
+        assert_eq!(step(4_700), (P5000_DRAMPLL_P0, 4_513_500));
+        assert_eq!(step(4_779), (0x0001_1201, 4_779_000));
+        assert_eq!(step(5_044), (0x0001_1301, 5_044_500));
+        assert_eq!(step(5_310), (0x0001_1401, 5_310_000));
+        assert_eq!(step(5_500), (0x0001_1401, 5_310_000));
+        for (coeff, khz) in [step(4_513), step(4_779), step(5_044), step(5_310)] {
+            assert!(p5000_drampll_ok(coeff));
+            assert_eq!(mclk_khz(2, 0x0006_3a01, 0x0c3a_1000, coeff), Some(khz));
+        }
+    }
+
+    #[test]
+    fn drampll_script_differs_from_the_traced_one_by_the_cold_load_write_only() {
+        let dram = &SEQ_P5000_P8_TO_P0_DRAMPLL[..];
+        let pos = dram
+            .windows(6)
+            .position(|w| {
+                w == [
+                    0x0013_2000,
+                    0x9801_0000,
+                    0x0013_2004,
+                    P5000_DRAMPLL_P0,
+                    0x0013_2000,
+                    0x9801_0001,
+                ]
+            })
+            .expect("inserted where the cold-load script has it");
+        // Removing the pair and restoring the list header gives back the traced script.
+        let mut back = [0u32; 283];
+        let mut o = 0;
+        for (i, &w) in dram.iter().enumerate() {
+            if i == pos + 2 || i == pos + 3 {
+                continue;
+            }
+            back[o] = w;
+            o += 1;
+        }
+        let hdr = (0..pos)
+            .rev()
+            .find(|&i| back[i] & 0xffff == 0x0021)
+            .unwrap();
+        back[hdr] -= 2 << 16;
+        assert_eq!(back, SEQ_P5000_P8_TO_P0);
+        assert_eq!(writes(dram).filter(|&(r, _)| r == 0x0013_2004).count(), 1);
+    }
+
+    #[test]
+    fn patch_drampll_writes_only_valid_coefficients() {
+        let mut s = SEQ_P5000_P8_TO_P0_DRAMPLL;
+        assert!(patch_drampll(&mut s, 0x0001_1301).is_some());
+        assert_eq!(last_write(&s, 0x0013_2004), Some(0x0001_1301));
+        assert_eq!(
+            s.iter()
+                .zip(SEQ_P5000_P8_TO_P0_DRAMPLL.iter())
+                .filter(|(a, b)| a != b)
+                .count(),
+            1
+        );
+        for bad in [
+            0x0001_1001,
+            0x0001_1501,
+            0x0002_1201,
+            0x0001_1202,
+            0x8001_1201,
+            0,
+        ] {
+            let mut t = SEQ_P5000_P8_TO_P0_DRAMPLL;
+            assert!(patch_drampll(&mut t, bad).is_none(), "{bad:#x}");
+            assert_eq!(t, SEQ_P5000_P8_TO_P0_DRAMPLL);
+        }
+        // The traced warm script has no DRAMPLL write to patch.
+        let mut w = SEQ_P5000_P8_TO_P0;
+        assert!(patch_drampll(&mut w, P5000_DRAMPLL_P0).is_none());
+    }
+
+    #[test]
+    fn drampll_up_list_differs_only_in_the_p8_to_p0_script() {
+        let b = board_for(PCI_ID_QUADRO_P5000).unwrap();
+        assert_eq!(b.p0_drampll, Some(P5000_DRAMPLL_P0));
+        let up_dram = b.up_dram.unwrap();
+        assert_eq!(up_dram.len(), b.up.len());
+        for (i, (a, d)) in b.up.iter().zip(up_dram).enumerate() {
+            if i == 12 {
+                assert_eq!(*a, Step::SeqPad(&SEQ_P5000_P8_TO_P0, 0x62));
+                assert_eq!(*d, Step::SeqPadDram(&SEQ_P5000_P8_TO_P0_DRAMPLL, 0x65));
+            } else {
+                assert_eq!(a, d, "step {i}");
+            }
+        }
+        for other in [PCI_ID_GTX_1070_TI, PCI_ID_GTX_1080] {
+            let o = board_for(other).unwrap();
+            assert!(o.up_dram.is_none() && o.p0_drampll.is_none());
+        }
     }
 }
