@@ -757,6 +757,12 @@ void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u
     pr_info("nvidia_rs: Pascal GDDR5X timings applied (profile=%u): t0 %u -> %u, t1 %u -> %u\n",
             profile, from_t0, to_t0, from_t1, to_t1);
 }
+void nv_rs_clock_path_refused_log(void *pci, int error, bool started)
+{
+    dev_warn(nv_rs_pci_device(pci),
+             "nvidia_rs: clock control REFUSED %s (error %d): this GPU stays at its slow boot clocks, with no core or memory boost, fan curve or power reading, until the module is reloaded (see bringup notes 4c47027d and 4c47027e)\n",
+             started ? "after the PMU started" : "while reading the board", error);
+}
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
 {
     pr_info("nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz\n",

@@ -2891,6 +2891,7 @@ fn try_gp107_runtime_clock(
     use crate::gp107_firmware::{self, Gp107ClockRunError};
     unsafe extern "C" {
         fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
+        fn nv_rs_clock_path_refused_log(pci: *mut core::ffi::c_void, error: i32, started: bool);
     }
     // Applies to every Pascal chip this runtime serves (GP102/GP104/GP106/GP107), not only GP107:
     // with it off the runtime starts on the no-clock path and the card stays at its boot clocks.
@@ -2902,6 +2903,7 @@ fn try_gp107_runtime_clock(
         Ok(prepared) => prepared,
         Err(error) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            unsafe { nv_rs_clock_path_refused_log(pci, error, false) };
             return Ok(false);
         }
     };
@@ -2921,6 +2923,7 @@ fn try_gp107_runtime_clock(
         Ok(()) => Ok(true),
         Err(Gp107ClockRunError::Fallback(error)) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            unsafe { nv_rs_clock_path_refused_log(pci, error, true) };
             Ok(false)
         }
         Err(Gp107ClockRunError::Fatal(error)) => Err(error),

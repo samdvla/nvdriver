@@ -205,17 +205,23 @@ pub(super) fn read_vin_fuses(
     guard: &mut LockedGpuRegisters,
     gp102: bool,
 ) -> Result<gp107_clock_vin::Fuses, i32> {
+    let mut read = |register| match guard.read(register)? {
+        u32::MAX => Err(-5),
+        // A PRI error word would otherwise be taken for calibration data.
+        value if value >> 20 == 0xbad => Err(-5),
+        value => Ok(value),
+    };
     Ok(gp107_clock_vin::Fuses {
         // nvgpu@1ae0167 hw_fuse_gp106.h:139-258 (fuse_vin_cal_*_r).
-        revision: guard.read(0x2164c)?,
-        gpc0: guard.read(0x21650)?,
-        gpc1: guard.read(0x21654)?,
-        gpc2: if gp102 { guard.read(0x21658)? } else { 0 },
-        gpc3: if gp102 { guard.read(0x2165c)? } else { 0 },
-        gpc4: if gp102 { guard.read(0x21660)? } else { 0 },
-        gpc5: if gp102 { guard.read(0x21664)? } else { 0 },
-        shared: guard.read(0x21668)?,
-        sram: guard.read(0x2166c)?,
+        revision: read(0x2164c)?,
+        gpc0: read(0x21650)?,
+        gpc1: read(0x21654)?,
+        gpc2: if gp102 { read(0x21658)? } else { 0 },
+        gpc3: if gp102 { read(0x2165c)? } else { 0 },
+        gpc4: if gp102 { read(0x21660)? } else { 0 },
+        gpc5: if gp102 { read(0x21664)? } else { 0 },
+        shared: read(0x21668)?,
+        sram: read(0x2166c)?,
     })
 }
 
@@ -827,7 +833,8 @@ impl BoardGroups {
         fll: &[u8],
         status: &[u8],
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)
+            .inspect_err(|status| io.note(0x4c47_027e, status.0))?;
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
