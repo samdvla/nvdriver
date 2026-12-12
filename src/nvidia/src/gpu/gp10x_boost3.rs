@@ -32,7 +32,8 @@ use super::{
     gp107_clock_programs::ClockPrograms,
     gp107_clock_pstate::ClockPstates,
     gp107_clock_transition::{
-        slave_frequency, FllClocks, LogicRail, OperatingPoint, GPC2CLK, SYS2CLK, XBAR2CLK,
+        point_at_or_above, slave_frequency, FllClocks, LogicRail, OperatingPoint, GPC2CLK, SYS2CLK,
+        XBAR2CLK,
     },
     gp107_voltage,
     gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
@@ -1136,6 +1137,9 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
 pub struct Boost3Ladder {
     points: [OperatingPoint; MAX_LADDER_POINTS],
     len: usize,
+    /// Fixed-voltage boards: the stock curve below the rated point, one FLL step each.
+    below: [OperatingPoint; gp104_core_oc::STEPS_BELOW],
+    below_len: usize,
 }
 
 impl Boost3Ladder {
@@ -1154,6 +1158,8 @@ impl Boost3Ladder {
         Self {
             points: [zero_point; MAX_LADDER_POINTS],
             len: 0,
+            below: [zero_point; gp104_core_oc::STEPS_BELOW],
+            below_len: 0,
         }
     }
 
@@ -1187,17 +1193,83 @@ impl Boost3Ladder {
         best
     }
 
+    /// The stock operating points one FLL step apart below the rated one, from the live curve:
+    /// voltage of the first curve point at or above each clock, XBAR and SYS by the VBIOS ratios.
+    #[inline(never)]
+    fn populate_below(
+        &mut self,
+        rom: &[u8],
+        fll: &[u8],
+        status: &[u8],
+        rated: OperatingPoint,
+    ) -> Result<(), NvStatus> {
+        self.below_len = 0;
+        let pstates = ClockPstates::from_rom(rom)?;
+        let active = pstates.state_by_id(0).ok_or(NvStatus::NOT_SUPPORTED)?;
+        let domains = ClockDomains::from_rom(rom)?;
+        let programs = ClockPrograms::from_rom(rom)?;
+        let scale = gp107_clock_fll::frequency_scale(fll, GPC2CLK, None)?;
+        for coefficient in
+            (gp104_core_oc::FLOOR_COEFFICIENT..gp104_core_oc::RATED_COEFFICIENT).rev()
+        {
+            let mhz = u16::try_from(scale.coefficient_mhz(coefficient as u16))
+                .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+            let (program, point) = point_at_or_above(&domains, &programs, status, GPC_DOMAIN, mhz)?;
+            let slave = |domain: u8, mask| {
+                let ratio = programs
+                    .slave_ratio(program, domain)
+                    .ok_or(NvStatus::NOT_SUPPORTED)?;
+                slave_frequency(fll, mask, mhz, ratio, active.clocks[usize::from(domain)])
+            };
+            let clocks = FllClocks {
+                gpc_khz: u32::from(mhz) * 1000,
+                xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK)?.min(rated.clocks.xbar_khz),
+                sys_khz: slave(SYS_DOMAIN, SYS2CLK)?.min(rated.clocks.sys_khz),
+            };
+            let target_uv = point.voltage_uv.max(rated.rail.minimum_uv);
+            if clocks.gpc_khz >= rated.clocks.gpc_khz || target_uv > rated.rail.target_uv {
+                continue;
+            }
+            self.below[self.below_len] = OperatingPoint {
+                clocks,
+                rail: LogicRail {
+                    target_uv,
+                    ..rated.rail
+                },
+            };
+            self.below_len += 1;
+        }
+        Ok(())
+    }
+
+    pub const fn below_len(&self) -> usize {
+        self.below_len
+    }
+
+    /// Operating point of a `gp104_core_oc::StepControl` position.
+    pub fn at_position(&self, position: i32) -> Option<OperatingPoint> {
+        if position >= 0 {
+            self.get(position as usize)
+        } else {
+            let index = position.unsigned_abs() as usize - 1;
+            (index < self.below_len).then(|| self.below[index])
+        }
+    }
+
     /// Fixed-voltage ladder (`gp104_core_oc`): the rated point, then FLL steps up to the target
-    /// at the stock voltage. Length 1 (no step) without a target or when the live rated point
+    /// at the live rated voltage. Length 1 (no step) without a target or when the live rated point
     /// is not the stock one.
     pub fn populate_fixed_voltage(
         &mut self,
+        rom: &[u8],
         fll: &[u8],
+        status: &[u8],
         rated: OperatingPoint,
         target_gpc2_mhz: Option<u16>,
     ) -> Result<usize, NvStatus> {
         self.points[0] = rated;
         self.len = 1;
+        self.populate_below(rom, fll, status, rated)?;
         let Some(target) = target_gpc2_mhz else {
             return Ok(1);
         };
@@ -1593,6 +1665,58 @@ mod tests {
         assert_eq!((cfg.rated_power_mw, cfg.thermal_target_c), (180_000, 83));
         assert_eq!((cfg.ina3221.port, cfg.ina3221.addr_7bit), (2, 0x40));
         assert_eq!(cfg.factory_delta_khz, 0);
+    }
+
+    /// The steps below 1733 MHz against what the stock driver requested itself: 3214 MHz at
+    /// 862.5 mV with XBAR2 3113 and SYS2 2885 MHz (P5000 trace, 4 loads).
+    #[test]
+    #[ignore = "requires the Quadro P5000 PROM dump and evaluated curve"]
+    fn p5000_steps_below_end_at_the_stock_base_point() {
+        let prom = std::fs::read(std::env::var_os("P5000_PROM_ROM").unwrap()).unwrap();
+        let status = std::fs::read(std::env::var_os("P5000_VF_STATUS").unwrap()).unwrap();
+        let mut rom = std::vec![0u8; prom.len()];
+        let len = super::super::gp107_voltage::assemble_prom_image(&prom, &mut rom).unwrap();
+        let rom = &rom[..len];
+        let mut fll = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        gp107_clock_fll::serialize_group(rom, &ClockDomains::from_rom(rom).unwrap(), &mut fll)
+            .unwrap();
+        let rated = super::super::gp107_clock_transition::boost_operating_point(rom, &fll, &status)
+            .unwrap();
+        assert_eq!(
+            (
+                rated.clocks.gpc_khz,
+                rated.clocks.xbar_khz,
+                rated.clocks.sys_khz
+            ),
+            (3_467_000, 3_341_000, 3_113_000)
+        );
+        assert_eq!(rated.rail.target_uv, 931_250);
+        let mut ladder = std::boxed::Box::new(Boost3Ladder::empty());
+        assert_eq!(
+            ladder.populate_fixed_voltage(rom, &fll, &status, rated, Some(3_822)),
+            Ok(15)
+        );
+        assert_eq!(ladder.below_len(), gp104_core_oc::STEPS_BELOW);
+        let mut last = rated;
+        for position in 1..=gp104_core_oc::STEPS_BELOW as i32 {
+            let p = ladder.at_position(-position).unwrap();
+            std::println!("{position} {p:?}");
+            assert!(p.clocks.gpc_khz < last.clocks.gpc_khz);
+            assert!(p.rail.target_uv <= last.rail.target_uv);
+            last = p;
+        }
+        assert_eq!(
+            (
+                last.clocks.gpc_khz,
+                last.clocks.xbar_khz,
+                last.clocks.sys_khz
+            ),
+            (3_214_000, 3_113_000, 2_885_000)
+        );
+        assert_eq!(last.rail.target_uv, 862_500);
+        assert!(ladder.at_position(-11).is_none());
+        assert_eq!(ladder.at_position(0), Some(rated));
+        assert_eq!(ladder.at_position(14).unwrap().clocks.gpc_khz, 3_822_000);
     }
 
     #[test]

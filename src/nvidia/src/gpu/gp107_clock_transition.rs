@@ -126,7 +126,7 @@ impl FllClocks {
     }
 }
 
-fn point_at_or_above(
+pub(crate) fn point_at_or_above(
     domains: &ClockDomains<'_>,
     programs: &ClockPrograms<'_>,
     status: &[u8],

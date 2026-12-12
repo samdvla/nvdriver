@@ -8,25 +8,31 @@
 //! - The PMU-evaluated V/F curve the stock driver read back has 80 GPC points up to 3822 MHz at
 //!   1.10 V; 3467 MHz is point 48 at 931.25 mV. Above it: 3493 at 943.75, 3518 at 950, 3594 at
 //!   981.25, 3695 at 1025, 3796 MHz at 1081.25 mV. The reliability voltage it read is 1068.75 mV.
-//! - Every stock request for 3467 MHz used 931.25 mV with XBAR2 3341 and SYS2 3113 MHz. Stock is
-//!   stopped by the table's frequency cap, not by voltage or power (115 W under an FMA load).
+//! - The curve moves with temperature. The GPC equation (VFE equations 13..18 the stock driver
+//!   uploads: chip-speed fuse, temperature, voltage) reproduces the 3467 MHz point of all eight
+//!   curve snapshots in the trace (44-52 C) with one fitted fuse value. It puts 3467 MHz at
+//!   931.25 mV up to about 52.7 C, 943.75 mV above that, 950 mV from 67.7 C and 962.5 mV from
+//!   79.7 C. The stock driver re-reads the curve while running and reissues its request (trace
+//!   lines 2112881 and 2113609). The trace ends below 52 C, so its 931.25 mV is the cool value.
+//! - Stock requests 3467 MHz with XBAR2 3341 and SYS2 3113 MHz. It is stopped by the table's
+//!   frequency cap, not by voltage or power (115 W under an FMA load).
 //!
-//! So every clock above 1733 MHz at 931.25 mV is outside the curve NVIDIA characterised for the
-//! card: this module spends timing margin and never adds voltage. XBAR and SYS keep their stock
-//! 1733 MHz values.
+//! So the steps above 1733 MHz run at the voltage the live curve gives for 1733 MHz at that
+//! moment, the one stock would use, and never more. They are outside the curve NVIDIA set for
+//! the card: this module spends timing margin. XBAR and SYS keep their 1733 MHz values.
 
 use super::{
     gp107_clock_fll::FllScale,
-    gp107_clock_transition::{FllClocks, LogicRail, OperatingPoint},
+    gp107_clock_transition::{FllClocks, OperatingPoint},
 };
 
-/// Stock P0 maximum, GPC2CLK MHz, and the voltage of every stock request for it.
+/// Stock P0 maximum, GPC2CLK MHz.
 pub const RATED_GPC2_MHZ: u32 = 3_467;
-pub const RATED_UV: u32 = 931_250;
-/// The live curve must still put 3467 MHz in this range, or the steps are withheld: a lower
-/// value would mean the PMU's own curve moved with our offset, a higher one that the card
-/// currently needs more voltage than stock used in the trace.
+/// Where the live curve may put 3467 MHz between 20 and 89 C by the card's own equation. Outside
+/// it the steps are withheld: lower would mean the curve moved with our offset, higher that the
+/// card is hotter than it may run.
 pub const RATED_UV_MIN: u32 = 912_500;
+pub const RATED_UV_MAX: u32 = 962_500;
 /// FLL coefficients (405 / 16 MHz of GPC2CLK each): 137 is 3467 MHz, 157 is 3974 MHz, the
 /// highest GPC2CLK this driver ever requests (`MAX_BOOST3_GPC2_MHZ`).
 pub const RATED_COEFFICIENT: u32 = 137;
@@ -87,11 +93,11 @@ pub const fn offset_khz(request: CoreRequest) -> i32 {
 pub const fn rated_point_ok(rated: OperatingPoint) -> bool {
     rated.clocks.gpc_khz == RATED_GPC2_MHZ * 1000
         && rated.rail.target_uv >= RATED_UV_MIN
-        && rated.rail.target_uv <= RATED_UV
+        && rated.rail.target_uv <= RATED_UV_MAX
 }
 
-/// The `step`-th operating point above the rated one (1-based), all at `RATED_UV` with the rated
-/// XBAR and SYS clocks; `None` past `target_gpc2_mhz`.
+/// The `step`-th operating point above the rated one (1-based), all at the live rated voltage
+/// with the rated XBAR and SYS clocks; `None` past `target_gpc2_mhz`.
 pub fn step_point(
     rated: OperatingPoint,
     scale: FllScale,
@@ -115,98 +121,89 @@ pub fn step_point(
             gpc_khz: gpc2_mhz * 1000,
             ..rated.clocks
         },
-        rail: LogicRail {
-            target_uv: RATED_UV,
-            ..rated.rail
-        },
+        rail: rated.rail,
     })
 }
 
-/// Where the power cap goes when the board exceeds its limit at the stock clock: the base point
-/// the stock driver itself runs in P0 (1607 MHz at 862.5 mV; 4 of 6 loads in the trace).
-pub const fn power_cap_point(rated: OperatingPoint) -> OperatingPoint {
-    OperatingPoint {
-        clocks: FllClocks {
-            gpc_khz: 3_214_000,
-            xbar_khz: 3_113_000,
-            sys_khz: 2_885_000,
-        },
-        rail: LogicRail {
-            target_uv: 862_500,
-            minimum_uv: rated.rail.minimum_uv,
-        },
-    }
-}
+/// Lowest FLL coefficient the power controller goes down to: 127 is 3214 MHz (1607 MHz), the
+/// base clock the stock driver itself runs in P0. 136..=127 follow the live stock curve.
+pub const FLOOR_COEFFICIENT: u32 = 127;
+pub const STEPS_BELOW: usize = (RATED_COEFFICIENT - FLOOR_COEFFICIENT) as usize;
 
-/// Samples (200 ms each) above the limit before capping, and at or below `RELEASE_MW` before
-/// going back to the stock clock.
-pub const CAP_SAMPLES: u32 = 3;
-pub const RELEASE_SAMPLES: u32 = 25;
-pub const RELEASE_MW: u32 = 150_000;
+/// The controller goes up only with this much room below the limit: one step is about 4-5 W at
+/// full load, so a step up cannot land above the limit and come straight back.
+pub const UP_MARGIN_MW: u32 = 8_000;
+/// Below this the next step up comes at every sample, otherwise after `UP_SAMPLES`.
+pub const FAST_UP_MW: u32 = 150_000;
+pub const UP_SAMPLES: u32 = 10;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CapAction {
-    None,
-    Engage,
-    Release,
-}
-
-/// Board power cap below the overclock ladder. Above the stock clock the governor already steps
-/// down on power; this handles more than 180 W at the stock clock itself.
+/// Power and temperature controller over single 12.66 MHz steps. Position 0 is 1733 MHz,
+/// positive positions are the fixed-voltage steps, negative ones the stock curve below it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PowerCap {
-    active: bool,
-    streak: u32,
+pub struct StepControl {
+    position: i32,
+    good: u32,
 }
 
-impl PowerCap {
+impl StepControl {
     pub const fn new() -> Self {
         Self {
-            active: false,
-            streak: 0,
+            position: 0,
+            good: 0,
         }
     }
 
-    pub const fn is_active(&self) -> bool {
-        self.active
+    pub const fn position(&self) -> i32 {
+        self.position
     }
 
     pub fn reset(&mut self) {
         *self = Self::new();
     }
 
-    /// `at_rated`: the core is at (not above) the stock clock. A missing reading never releases.
-    pub fn step(&mut self, power_mw: Option<u32>, at_rated: bool) -> CapAction {
-        let hit = match power_mw {
-            Some(mw) if self.active => mw <= RELEASE_MW,
-            Some(mw) => at_rated && mw > POWER_LIMIT_MW,
-            None => false,
-        };
-        if !hit {
-            self.streak = 0;
-            return CapAction::None;
-        }
-        self.streak += 1;
-        let needed = if self.active {
-            RELEASE_SAMPLES
+    /// Telemetry fault or thermal denial: give up any overclock, keep any step below 1733 MHz.
+    pub fn fault(&mut self) {
+        self.position = self.position.min(0);
+        self.good = 0;
+    }
+
+    /// One 200 ms sample. `top` and `bottom` are the steps available right now.
+    pub fn step(
+        &mut self,
+        power_mw: u32,
+        temp_c: u32,
+        temp_target_c: u32,
+        top: i32,
+        bottom: i32,
+    ) -> i32 {
+        let over = power_mw.saturating_sub(POWER_LIMIT_MW);
+        if over > 0 || temp_c >= temp_target_c {
+            self.good = 0;
+            self.position = if over > 25_000 {
+                // Far over: leave the overclock at once.
+                self.position.min(0) - 2
+            } else if over > 10_000 {
+                self.position - 2
+            } else {
+                self.position - 1
+            };
+        } else if power_mw <= POWER_LIMIT_MW - UP_MARGIN_MW && temp_c + 2 <= temp_target_c {
+            self.good += 1;
+            if power_mw <= FAST_UP_MW || self.good >= UP_SAMPLES {
+                self.good = 0;
+                self.position += 1;
+            }
         } else {
-            CAP_SAMPLES
-        };
-        if self.streak < needed {
-            return CapAction::None;
+            self.good = 0;
         }
-        self.streak = 0;
-        self.active = !self.active;
-        if self.active {
-            CapAction::Engage
-        } else {
-            CapAction::Release
-        }
+        self.position = self.position.min(top).max(bottom);
+        self.position
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::gp107_clock_transition::LogicRail;
     use super::*;
 
     fn rated(uv: u32) -> OperatingPoint {
@@ -252,55 +249,100 @@ mod tests {
     }
 
     #[test]
-    fn steps_never_add_voltage_or_move_xbar_and_sys() {
+    fn steps_follow_the_live_rated_voltage_and_keep_xbar_and_sys() {
         let scale = FllScale::gp10x_gpc2_for_tests();
-        let mut last = 3_467_000;
-        for step in 1..=20 {
-            let p = step_point(rated(925_000), scale, step, 3_974).unwrap();
-            assert!(p.clocks.gpc_khz > last && p.clocks.gpc_khz <= 3_974_000);
-            last = p.clocks.gpc_khz;
-            assert_eq!(p.rail.target_uv, RATED_UV);
-            assert_eq!(p.clocks.xbar_khz, 3_341_000);
-            assert_eq!(p.clocks.sys_khz, 3_113_000);
+        for uv in [931_250, 943_750, 950_000, 962_500] {
+            let mut last = 3_467_000;
+            for step in 1..=20 {
+                let p = step_point(rated(uv), scale, step, 3_974).unwrap();
+                assert!(p.clocks.gpc_khz > last && p.clocks.gpc_khz <= 3_974_000);
+                last = p.clocks.gpc_khz;
+                assert_eq!(p.rail, rated(uv).rail);
+                assert_eq!(p.clocks.xbar_khz, 3_341_000);
+                assert_eq!(p.clocks.sys_khz, 3_113_000);
+            }
+            assert_eq!(last, 3_974_000);
         }
-        assert_eq!(last, 3_974_000);
-        assert!(step_point(rated(RATED_UV), scale, 21, 3_974).is_none());
-        assert!(step_point(rated(RATED_UV), scale, 0, 3_974).is_none());
-        assert!(step_point(rated(RATED_UV), scale, 2, 3_493).is_none());
-        // A rated point that moved withholds every step.
-        for uv in [900_000, 943_750, 1_068_750] {
+        let cool = rated(931_250);
+        assert!(step_point(cool, scale, 21, 3_974).is_none());
+        assert!(step_point(cool, scale, 0, 3_974).is_none());
+        assert!(step_point(cool, scale, 2, 3_493).is_none());
+        // 1911 MHz, the top of the card's own curve, is step 14.
+        assert_eq!(core_request(1_911), CoreRequest::Target { gpc2_mhz: 3_822 });
+        assert_eq!(
+            step_point(cool, scale, 14, 3_822).unwrap().clocks.gpc_khz,
+            3_822_000
+        );
+        for uv in [900_000, 975_000, 1_068_750] {
             assert!(step_point(rated(uv), scale, 1, 3_974).is_none());
         }
-        let mut other = rated(RATED_UV);
+        let mut other = cool;
         other.clocks.gpc_khz = 3_442_000;
         assert!(step_point(other, scale, 1, 3_974).is_none());
-        let cap = power_cap_point(rated(RATED_UV));
-        assert!(cap.rail.target_uv < RATED_UV && cap.clocks.gpc_khz < 3_467_000);
     }
 
     #[test]
-    fn power_cap_engages_at_the_stock_clock_and_never_releases_blind() {
-        let mut cap = PowerCap::new();
-        // Above the stock clock the governor steps down; the cap waits.
+    fn controller_moves_one_step_at_a_time_and_holds_below_the_limit() {
+        let (top, bottom) = (4, -(STEPS_BELOW as i32));
+        let mut c = StepControl::new();
+        // Light load: one step per sample up to the target.
+        for want in [1, 2, 3, 4, 4] {
+            assert_eq!(c.step(130_000, 60, 83, top, bottom), want);
+        }
+        // Slightly over: down one at a time, through 1733 MHz, never past the floor.
+        for want in (bottom..4).rev() {
+            assert_eq!(c.step(180_001, 60, 83, top, bottom), want);
+        }
+        assert_eq!(c.step(180_001, 60, 83, top, bottom), bottom);
+        // Inside the margin: hold.
+        for _ in 0..50 {
+            assert_eq!(c.step(172_001, 60, 83, top, bottom), bottom);
+        }
+        // Room again: one step per two seconds.
+        for _ in 1..UP_SAMPLES {
+            assert_eq!(c.step(172_000, 60, 83, top, bottom), bottom);
+        }
+        assert_eq!(c.step(172_000, 60, 83, top, bottom), bottom + 1);
+    }
+
+    #[test]
+    fn controller_settles_instead_of_toggling() {
+        // 176 W at 1733 MHz, 4.5 W per step: the heavy soak of 2026-12-12 with a +4 target.
+        let mut c = StepControl::new();
+        let (mut low, mut high) = (i32::MAX, i32::MIN);
+        for sample in 0..2_000 {
+            let power = (176_000 + c.position() * 4_500) as u32;
+            let p = c.step(power, 70, 83, 4, -10);
+            if sample > 100 {
+                low = low.min(p);
+                high = high.max(p);
+            }
+        }
+        assert!(high - low <= 1, "{low}..{high}");
+        assert!(low >= -2, "{low}");
+    }
+
+    #[test]
+    fn controller_backs_off_for_heat_overshoot_and_faults() {
+        let mut c = StepControl::new();
         for _ in 0..10 {
-            assert_eq!(cap.step(Some(200_000), false), CapAction::None);
+            c.step(100_000, 60, 83, 10, -10);
         }
-        assert_eq!(cap.step(Some(180_001), true), CapAction::None);
-        assert_eq!(cap.step(Some(180_001), true), CapAction::None);
-        assert_eq!(cap.step(Some(180_001), true), CapAction::Engage);
-        assert!(cap.is_active());
-        for _ in 0..RELEASE_SAMPLES * 2 {
-            assert_eq!(cap.step(None, true), CapAction::None);
-            assert_eq!(cap.step(Some(150_001), true), CapAction::None);
+        assert_eq!(c.position(), 10);
+        assert_eq!(c.step(100_000, 83, 83, 10, -10), 9);
+        assert_eq!(c.step(100_000, 82, 83, 10, -10), 9);
+        assert_eq!(c.step(191_000, 60, 83, 10, -10), 7);
+        assert_eq!(c.step(206_000, 60, 83, 10, -10), -2);
+        c.fault();
+        assert_eq!(c.position(), -2);
+        for _ in 0..5 {
+            c.step(100_000, 60, 83, 10, -10);
         }
-        for _ in 1..RELEASE_SAMPLES {
-            assert_eq!(cap.step(Some(150_000), true), CapAction::None);
-        }
-        assert_eq!(cap.step(Some(150_000), true), CapAction::Release);
-        assert!(!cap.is_active());
-        // Exactly at the limit is allowed.
-        for _ in 0..10 {
-            assert_eq!(cap.step(Some(180_000), true), CapAction::None);
-        }
+        assert_eq!(c.position(), 3);
+        c.fault();
+        assert_eq!(c.position(), 0);
+        // Steps withheld: the target shrinks to 1733 MHz.
+        c.step(100_000, 60, 83, 10, -10);
+        assert_eq!(c.step(160_000, 60, 83, 0, -10), 0);
     }
 }

@@ -326,7 +326,8 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).inject_transition_56).write(false);
             core::ptr::addr_of_mut!((*ptr).consumed_inject_map_gen).write(None);
             core::ptr::addr_of_mut!((*ptr).core_target).write(core_target);
-            core::ptr::addr_of_mut!((*ptr).power_cap).write(gp104_core_oc::PowerCap::new());
+            core::ptr::addr_of_mut!((*ptr).steps).write(gp104_core_oc::StepControl::new());
+            core::ptr::addr_of_mut!((*ptr).step_notes).write(0);
         }
         Ok(Self { storage })
     }
@@ -369,9 +370,11 @@ struct Boost3State {
     faulted: bool,
     inject_transition_56: bool,
     consumed_inject_map_gen: Option<u32>,
-    /// Fixed-voltage boards (`gp104_core_oc`): the GPC2CLK target and the 180 W cap.
+    /// Fixed-voltage boards (`gp104_core_oc`): the GPC2CLK target and the step controller.
     core_target: Option<u16>,
-    power_cap: gp104_core_oc::PowerCap,
+    steps: gp104_core_oc::StepControl,
+    /// Operating-point notes this context; the power controller can move all day.
+    step_notes: u32,
 }
 
 impl Boost3State {
@@ -1603,7 +1606,9 @@ impl Session {
         let ladder =
             unsafe { &mut *ladder_buf.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
         let populated = if cfg.fixed_voltage {
-            ladder.populate_fixed_voltage(tables.fll, rated_peak, core_target)
+            ladder.populate_fixed_voltage(
+                tables.rom, tables.fll, status.bytes(), rated_peak, core_target,
+            )
         } else {
             ladder.populate_from_curve(
                 tables.rom,
@@ -2228,7 +2233,8 @@ impl ClockHardware {
         self.thermal_guard.reset_context();
         if let Some(b3) = self.boost3.as_mut() {
             b3.gov.reset();
-            b3.power_cap.reset();
+            b3.steps.reset();
+            b3.step_notes = 0;
             b3.fast_tick_on = false;
             b3.inject_transition_56 = false;
         }
@@ -2357,7 +2363,10 @@ impl ClockHardware {
         force_note: bool,
     ) {
         let rated_power_mw = if let Some(b3) = self.boost3.as_mut() {
-            if force_note || point.clocks.gpc_khz != b3.last_logged_khz {
+            const MAX_STEP_NOTES: u32 = 100;
+            let quiet = b3.cfg.fixed_voltage && b3.step_notes >= MAX_STEP_NOTES;
+            if force_note || (!quiet && point.clocks.gpc_khz != b3.last_logged_khz) {
+                b3.step_notes = b3.step_notes.saturating_add(1);
                 b3.last_logged_khz = point.clocks.gpc_khz;
                 io.note(0x4c47_0268, point.clocks.gpc_khz);
                 io.note(0x4c47_0269, point.rail.target_uv);
@@ -2510,6 +2519,7 @@ impl ClockHardware {
     ) {
         let rated = if let Some(b3) = self.boost3.as_mut() {
             b3.gov.reset();
+            b3.steps.fault();
             b3.rated_point
         } else {
             self.peak
@@ -2556,7 +2566,7 @@ impl ClockHardware {
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
         if b3.cfg.fixed_voltage {
             return ladder
-                .populate_fixed_voltage(fll, rated_point, b3.core_target)
+                .populate_fixed_voltage(rom, fll, vf_bytes, rated_point, b3.core_target)
                 .map(|_| ());
         }
         ladder
@@ -2727,46 +2737,12 @@ impl ClockHardware {
             }
         }
 
-        if cfg.fixed_voltage {
-            let at_rated = !gp10x_boost3::is_above_rated(self.current, rated);
-            let action = self
-                .boost3
-                .as_mut()
-                .map_or(gp104_core_oc::CapAction::None, |b3| b3.power_cap.step(power_mw, at_rated));
-            if action == gp104_core_oc::CapAction::Engage {
-                io.note(0x4c47_027a, power_mw.unwrap_or(0));
-                let point = gp104_core_oc::power_cap_point(rated);
-                if let Err(err) = self.transition_operating_point(io, transport, point) {
-                    // The cap could not be applied: give the context up to the boot clocks
-                    // rather than run on above the board limit.
-                    io.note(0x4c47_026f, err.0);
-                    if let Some(b3) = self.boost3.as_mut() {
-                        b3.gov.record_transition_failure();
-                    }
-                    let _ = self.restore(io, transport);
-                    return;
-                }
-                self.emit_boost3_transition(io, point, power_mw, true);
-            } else if action == gp104_core_oc::CapAction::Release {
-                io.note(0x4c47_027b, power_mw.unwrap_or(0));
-            }
-            if self.boost3.as_ref().is_some_and(|b3| b3.power_cap.is_active()) {
-                crate::rmapi_node::gp10x_publish_power_volt(
-                    pci,
-                    self.current.rail.target_uv,
-                    power_mw.unwrap_or(0),
-                    cfg.rated_power_mw,
-                    None,
-                );
-                return;
-            }
-        }
-
         let (outcome, target, live_rated, consec, sess) = {
             let Some(b3) = self.boost3.as_mut() else {
                 return;
             };
-            let len = b3.ladder().len();
+            // A fixed-voltage ladder can be one point long; faults still have to count.
+            let len = if cfg.fixed_voltage { b3.ladder().len().max(2) } else { b3.ladder().len() };
             let cap_idx = b3.ladder().cap_index_for_voltage(b3.vrel_uv);
             let outcome = b3.gov.step_checked(
                 temp_c,
@@ -2778,7 +2754,23 @@ impl ClockHardware {
                 cfg.thermal_target_c,
                 self.thermal_guard.p0_denied(),
             );
-            let target = b3.ladder().get(outcome.target_idx).unwrap_or(b3.rated_point);
+            let target = if cfg.fixed_voltage {
+                // The governor above only judges faults and thermal denial here.
+                match (outcome.fail_closed, power_mw, temp_c) {
+                    (false, Some(mw), Some(temp)) => {
+                        let top = b3.ladder().len() as i32 - 1;
+                        let bottom = -(b3.ladder().below_len() as i32);
+                        let position = b3.steps.step(mw, temp, cfg.thermal_target_c, top, bottom);
+                        b3.ladder().at_position(position).unwrap_or(b3.rated_point)
+                    }
+                    _ => {
+                        b3.steps.fault();
+                        b3.rated_point
+                    }
+                }
+            } else {
+                b3.ladder().get(outcome.target_idx).unwrap_or(b3.rated_point)
+            };
             (
                 outcome,
                 target,

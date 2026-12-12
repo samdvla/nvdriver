@@ -260,7 +260,7 @@ size_t nv_rs_gp10x_boost3_map_copy(u8 *out, size_t cap)
 }
 static unsigned int gp104_gpc_mhz = 0;
 module_param(gp104_gpc_mhz, uint, 0444);
-MODULE_PARM_DESC(gp104_gpc_mhz, "Opt-in Quadro P5000 (10de:1bb0) core clock in MHz above 1733 at the stock voltage, with gp104_runtime_boost=1 (0=stock; 1746..2000 rounds down to a 12.66 MHz step, highest 1987; outside the V/F curve NVIDIA set for the card; applied only with live power and temperature readings, steps down above 180 W; anything else stays at 1733)");
+MODULE_PARM_DESC(gp104_gpc_mhz, "Opt-in Quadro P5000 (10de:1bb0) core clock in MHz above 1733 at the voltage the live curve gives for 1733, with gp104_runtime_boost=1 (0=stock; 1746..2000 rounds down to a 12.66 MHz step, highest 1987; outside the V/F curve NVIDIA set for the card; applied only with live power and temperature readings, steps down above 180 W; anything else stays at 1733)");
 u32 nv_rs_gp104_gpc_mhz(void) { return gp104_gpc_mhz; }
 static char gp104_gpc_mhz_map[256] = "";
 module_param_string(gp104_gpc_mhz_map, gp104_gpc_mhz_map, sizeof(gp104_gpc_mhz_map), 0444);
