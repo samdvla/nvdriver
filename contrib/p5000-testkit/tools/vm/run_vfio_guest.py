@@ -451,6 +451,9 @@ def build_vfio_device_arg(bdf: str, bus: str, *, rombar_off: bool = False, romfi
         parts.append("rombar=0")
     if romfile:
         parts.append(f"romfile={romfile.replace(',', ',,')}")
+    if os.environ.get("NV_RS_CLIQUE"):
+        # P5000 kit: same clique on every card tells the stock guest driver that P2P DMA works.
+        parts.append(f"x-nv-gpudirect-clique={os.environ['NV_RS_CLIQUE']}")
     return ",".join(parts)
 
 
@@ -526,7 +529,7 @@ STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
 [ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
 {stock_drm_preload_line(kver)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
-insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
+insmod "$STOCK_DIR/nvidia-uvm.ko" {os.environ.get("NV_RS_STOCK_UVM_PARAMS", "")} && \\
 echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
 mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null || true
 i=0
@@ -721,7 +724,7 @@ def build_qemu_cmd(
         "-machine", "q35,accel=kvm",
         "-cpu", cpu or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb),
         "-m", str(ram_mb),
-        "-smp", "4",
+        "-smp", os.environ.get("NV_RS_VM_SMP") or "4",
         "-nodefaults",
         "-display", "none",
         "-serial", "stdio",
@@ -730,7 +733,9 @@ def build_qemu_cmd(
         "-nic", "none",
         "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
     ]
-    if len(bdfs) >= 2:
+    # P5000 kit: NV_RS_ROOT_PORTS=1 gives each card its own root port. The virtual switch advertises
+    # 2.5 GT/s x1, and nvidia_rs clamps the physical link to its upstream port.
+    if len(bdfs) >= 2 and not os.environ.get("NV_RS_ROOT_PORTS"):
         # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
         # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
         qemu_cmd += [

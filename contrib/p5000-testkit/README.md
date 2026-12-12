@@ -20,18 +20,31 @@ Measured on one P5000 (GP104 A1, VBIOS 86.04.69.00.20), host kernel 6.17.2-1-pve
 
 Compute is unchanged (about 8,000 GFLOPS FP32).
 
+## Real model: Qwen4-35B-A3B on two cards
+
+Same guest, same llama.cpp-pascal build (tensor split, MTP drafts, ctx 262144), temperature 1.0:
+
+| Test | stock tok/s (ms/step) | this branch at 5310 MHz | change |
+|---|---|---|---|
+| prose | 102.3 (22.18) | 110.0 (20.63) | +7.5 % |
+| code | 115.2 (24.12) | 122.9 (22.61) | +6.7 % |
+| edit | 156.4 (37.99) | 164.9 (36.03) | +5.4 % |
+| 7 prose prompts | 93.0 (22.09) | 99.9 (20.56) | +7.4 % |
+| 3 code prompts | 112.9 (24.10) | 120.3 (22.60) | +6.6 % |
+
+Greedy output on three prompts (608 tokens) was identical to stock, including the top-10 probabilities.
+
 ## Known problems
 
-- **No LLM number yet.** The +18 % is memory throughput in a synthetic benchmark, not tokens/s.
-- Random access (gather) measured 6.4-6.8 GB/s here against 10.8 on stock. Under investigation; the stock figure was
-  taken on the host and ours in the guest.
-- 394 MiB less usable VRAM per card (15,872 vs 16,266 MiB).
-- **No fan control for GP104.** A long soak reached 90 C in about 2 minutes; the driver then dropped the memory to
-  idle clock. Keep `MEMTEST_PASSES` at 5 and let the card cool between runs.
-- `gddr5x_timing_profile` corrupts memory on this board (33.5 M mismatches at 5310 MHz). Leave it at 0.
-- Only one card has been tested. Two cards, peer-to-peer and NCCL have not.
-- VBIOS other than 86.04.69.00.20: the memory tables come from a trace of that one. The driver checks the entry state
-  and refuses if it differs, but it has not been tried.
+- **Above the declared limit.** The VBIOS lists 2500-5000 MHz for the memory PLL. 5310 passed every test on two cards
+  but is outside that; long-term wear is unknown. 4957 is the highest step inside it (not tested).
+- Only run inside a VM so far, for under an hour at a time. No install on a host, no long soak with a model.
+- Random access (gather) is 6.6 GB/s against 10.8 on stock; cause unknown, no token cost seen at equal clocks on one card.
+- 16,192 MiB usable per card with `legacy_vram_reserve_mb=192` (stock 16,266).
+- `gddr5x_timing_profile` corrupts memory on this board. Leave it at 0.
+- The card needs the stock driver to initialise it once per guest boot (the kit does this).
+- `force_pcie_gen=3` failed in the guest (cuInit error). Leave it unset and use `NV_RS_ROOT_PORTS=1` for two cards.
+- Tables come from VBIOS 86.04.69.00.20. The driver refuses if the entry state differs.
 
 ## Needs
 
@@ -55,7 +68,7 @@ python3 tools/extract_gv100_firmware.py --rm-object target/stock-580.178.04/nv-k
   --out $K/firmware/nvidia-rs/580.178.04/gv100.fw --manifest $K/firmware/manifest.json
 ```
 
-## Run
+## Run one card
 
 Stop everything that uses the card (inference servers, `nvidia-persistenced`, monitoring that calls `nvidia-smi`), then:
 
@@ -64,7 +77,7 @@ cd contrib/p5000-testkit; C=0000:02:00.0            # your card
 nvidia-smi -i $C -pm 0
 MEMTEST_PASSES=5 ./run-test.sh stock $C             # reference in the same guest
 ./return-to-host.sh $C                              # gate: the card must come back to the stock driver
-P="gp104_runtime_boost=1 gp10x_mclk_p0=3"
+P="gp104_runtime_boost=1 gp10x_mclk_p0=3 gp10x_fan_pmu=3 legacy_vram_page_reuse=1 legacy_vram_reserve_mb=192"
 MEMTEST_PASSES=5 ./run-test.sh D $C $P gp104_mclk_p0_mhz=0      # 4513
 MEMTEST_PASSES=5 ./run-test.sh D $C $P gp104_mclk_p0_mhz=4779
 MEMTEST_PASSES=5 ./run-test.sh D $C $P gp104_mclk_p0_mhz=5044
@@ -81,3 +94,18 @@ shows the requested memory clock, and `dtod_copy_engine` is close to the table.
 (training failed). `4c470243 00000001` means the entry state did not match and nothing was written.
 
 If the card does not come back to the stock driver: do not reset it through sysfs. Leave it and reboot the host when convenient.
+
+## Two cards: link check
+
+Both cards go to one guest, so a boot VGA card loses the host console (release `simple-framebuffer` first) and everything
+on both cards must be stopped.
+
+```sh
+export BDF2=0000:03:00.0 NV_RS_CLIQUE=0 NV_RS_ROOT_PORTS=1 NV_RS_VM_RAM_MB=8192
+DUO=p2p ./run-test.sh stock $C
+DUO=p2p ./run-test.sh D $C $P gp104_mclk_p0_mhz=5310
+unset BDF2; ./return-to-host.sh $C; ./return-to-host.sh 0000:03:00.0
+```
+
+Pass: `P2P RESULT PASS` twice in the full log, no `mismatches=` above 0, direct copies near 10.4 GB/s. (The summary JSON says
+`"passed": false` for this job because it carries no benchmark result; judge it by the P2P lines.)

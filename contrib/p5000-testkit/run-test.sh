@@ -25,11 +25,22 @@ EXTRA=${*:-}
 TIMEOUT=${TIMEOUT:-480}
 
 [ "$(id -u)" = 0 ] || die "run as root"
-case "$MODE" in A|B|C|D|stock) ;; *) die "mode must be A, B, C, D or stock" ;; esac
+case "$MODE" in A|B|C|D|E|F|stock) ;; *) die "mode must be A-E or stock" ;; esac
 case "$BDF" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].0) ;; *) die "bdf must look like 0000:02:00.0" ;; esac
 DEV=/sys/bus/pci/devices/$BDF
 [ -e "$DEV" ] || die "$BDF not present"
 [ "$(cat $DEV/vendor):$(cat $DEV/device)" = "0x10de:0x1bb0" ] || die "$BDF is not a Quadro P5000 (10de:1bb0)"
+
+# Optional second card: BDF2=0000:03:00.0 (both cards go to the same guest).
+BDF2=${BDF2:-}; BDFARG=""
+if [ -n "$BDF2" ]; then
+    [ "$BDF2" != "$BDF" ] && [ "$(cat /sys/bus/pci/devices/$BDF2/device)" = 0x1bb0 ] || die "BDF2 $BDF2 is not a second P5000"
+    grep -q simpledrm /proc/iomem && die "the boot framebuffer still sits on a P5000; release it first"
+    if [ "$(basename "$(readlink -f /sys/bus/pci/devices/$BDF2/driver)")" = nvidia ]; then
+        [ "$(timeout 20 nvidia-smi -i $BDF2 --query-gpu=persistence_mode --format=csv,noheader)" = Disabled ] || die "persistence mode is on for $BDF2"
+    fi
+    BDFARG="--bdf $BDF2"
+fi
 
 # ---- health gates (AGENTS.md section 2) ----
 T=$(cat /proc/sys/kernel/tainted)
@@ -105,7 +116,7 @@ if [ -n "${TRACE:-}" ]; then
 fi
 
 # ---- environment for the guest benchmark (guest/run.sh sources guest/env.sh) ----
-{ echo "export MEMTEST_PASSES=${MEMTEST_PASSES:-1}"; [ -n "${LLM_DIR:-}" ] && echo "export LLM_DIR=$LLM_DIR"; true; } > guest/env.sh
+{ echo "export MEMTEST_PASSES=${MEMTEST_PASSES:-1}"; [ -n "${LLM_DIR:-}" ] && echo "export LLM_DIR=$LLM_DIR"; [ -n "${REGDUMP:-}" ] && echo "export REGDUMP=1"; [ -n "${DUO:-}" ] && echo "export DUO=$DUO DUO_FORCE=${DUO_FORCE:-}"; true; } > guest/env.sh
 HOMEARG=""; [ -n "${LLM_DIR:-}" ] && HOMEARG="--home-mount $LLM_DIR"
 
 # ---- run ----
@@ -116,7 +127,7 @@ export NV_RS_GUEST_PRELOAD='echo -n /repo/firmware > /sys/module/firmware_class/
 # un-POSTed in the guest and the GP104 runtime refuses it (note 4c470009). Load the host's stock
 # nvidia.ko once in the same guest boot to POST it, then unload it before nvidia_rs loads. WARM=0 disables.
 if [ "$MODE" != stock ] && [ "${WARM:-1}" = 1 ]; then
-    NV_RS_GUEST_PRELOAD="$NV_RS_GUEST_PRELOAD"'; echo "KIT warmup: stock nvidia.ko POST"; insmod /lib/modules/$(uname -r)/updates/dkms/nvidia.ko; echo "KIT warmup insmod rc=$?"; timeout 60 /usr/bin/nvidia-smi --query-gpu=name,pstate,clocks.sm,clocks.mem,memory.total --format=csv,noheader; echo "KIT warmup smi rc=$?"; echo "KIT warmup modules: $(grep -E "^nvidia" /proc/modules | cut -d" " -f1,3,4 | tr "\n" ";")"; rmmod nvidia_drm 2>/dev/null; rmmod nvidia_modeset 2>/dev/null; rmmod nvidia_uvm 2>/dev/null; n=0; until rmmod nvidia 2>/dev/null; do n=$((n+1)); [ $n -ge 8 ] && break; sleep 1; done; if grep -q "^nvidia " /proc/modules; then echo "KIT warmup rmmod FAILED after $n tries"; else echo "KIT warmup rmmod ok after $n retries"; fi; rm -f /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools'
+    NV_RS_GUEST_PRELOAD="$NV_RS_GUEST_PRELOAD"'; echo "KIT warmup: stock nvidia.ko POST"; insmod /lib/modules/$(uname -r)/updates/dkms/nvidia.ko; echo "KIT warmup insmod rc=$?"; timeout 60 /usr/bin/nvidia-smi --query-gpu=name,pstate,clocks.sm,clocks.mem,memory.total --format=csv,noheader; echo "KIT warmup smi rc=$?"; echo "KIT warmup modules: $(grep -E "^nvidia" /proc/modules | cut -d" " -f1,3,4 | tr "\n" ";")"; rmmod nvidia_drm 2>/dev/null; rmmod nvidia_modeset 2>/dev/null; rmmod nvidia_uvm 2>/dev/null; n=0; until rmmod nvidia 2>/dev/null; do n=$((n+1)); [ $n -ge 8 ] && break; sleep 1; done; if grep -q "^nvidia " /proc/modules; then echo "KIT warmup rmmod FAILED after $n tries"; else echo "KIT warmup rmmod ok after $n retries"; fi; rm -f /dev/nvidia0 /dev/nvidia1 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools'
     export NV_RS_GUEST_PRELOAD
 fi
 if [ -n "${TRACE:-}" ]; then
@@ -125,10 +136,10 @@ if [ -n "${TRACE:-}" ]; then
 fi
 STAMP=$(date +%Y%m%d-%H%M%S)
 SLUG=$(printf '%s' "${EXTRA:-default}" | tr -c 'A-Za-z0-9=_.-' '_' | cut -c1-60)
-TAG=$(echo "$BDF" | tr ':.' '__')-$DRIVER
+TAG=$(echo "$BDF${BDF2:+-$BDF2}" | tr ':.' '__')-$DRIVER
 echo "run-test: mode=$MODE driver=$DRIVER modparams='$EXTRA' timeout=${TIMEOUT}s"
 set +e
-python3 tools/vm/run_vfio_guest.py --bdf "$BDF" --driver "$DRIVER" --timeout "$TIMEOUT" --rombar-off $HOMEARG \
+python3 tools/vm/run_vfio_guest.py --bdf "$BDF" $BDFARG --driver "$DRIVER" --timeout "$TIMEOUT" --rombar-off $HOMEARG \
     --modparams "$EXTRA" --cmd "/bin/sh /repo/guest/run.sh \"\$GPU_BDF\" $MODE" > "reports/$STAMP-$MODE-$SLUG.json"
 RC=$?
 set -e

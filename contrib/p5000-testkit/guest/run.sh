@@ -32,7 +32,10 @@ if [ "$(cat $TR/current_tracer 2>/dev/null)" = mmiotrace ]; then
     exit 0
 fi
 
+if [ -n "${DUO:-}" ]; then sh /repo/guest/duo.sh "$MODE"; exit $?; fi
+if [ -n "${REGDUMP:-}" ]; then /usr/bin/python3 /repo/guest/regdump.py "$BDF"; exit $?; fi
 if [ -n "${LLM_DIR:-}" ]; then sh /repo/guest/llm.sh "$BDF" "$MODE"; RC=$?; dmesg | grep -iE "bringup note 4c4702|xid|gddr5x" | tail -60; exit $RC; fi
+echo "KIT uvm page_table_location=$(cat /sys/module/nvidia_uvm/parameters/uvm_page_table_location 2>&1)"
 hwmon before
 echo "=== KIT nvidia-smi (before)"
 timeout 30 /usr/bin/nvidia-smi 2>&1 | head -25
