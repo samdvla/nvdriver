@@ -145,8 +145,10 @@ fi
 echo "================ result ($STAMP, $MODE, '$EXTRA') ================"
 cat "reports/$STAMP-$MODE-$SLUG.json"
 if [ -f "reports/$STAMP-$MODE-$SLUG.log" ]; then
-    grep -E "NV_RS_VFIO_(INSMOD|RUN_END|RMMOD|ERROR)|KIT firmware|^BENCH (device|module|using|smoke|fma best|fma rep=3|spin pass=1|bw|nvml|hwmon|FAIL|FATAL)|^\{\"bench\"|Kernel panic|BUG:|Oops" \
+    grep -E "NV_RS_VFIO_(INSMOD|RUN_END|RMMOD|ERROR)|KIT firmware|^BENCH (device|module|using|smoke|fma best|fma rep=3|spin pass=1|bw|stream bytes|gather table|memtest total|nvml|hwmon|FAIL|FATAL)|^\{\"bench\"|Kernel panic|BUG:|Oops" \
         "reports/$STAMP-$MODE-$SLUG.log" | cut -c1-240
+    echo "---- memory clock problems (none expected) ----"
+    grep -E "bringup note 4c47024[235]" "reports/$STAMP-$MODE-$SLUG.log" | sort -u | head -8 || true
     echo "---- last driver lines ----"
     grep -iE "bringup note|xid|NVRM" "reports/$STAMP-$MODE-$SLUG.log" | tail -15 | cut -c1-200
     echo "full log: $KIT/reports/$STAMP-$MODE-$SLUG.log"
