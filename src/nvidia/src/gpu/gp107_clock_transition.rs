@@ -126,7 +126,7 @@ impl FllClocks {
     }
 }
 
-fn point_at_or_above(
+pub(crate) fn point_at_or_above(
     domains: &ClockDomains<'_>,
     programs: &ClockPrograms<'_>,
     status: &[u8],
@@ -176,6 +176,18 @@ pub(crate) fn slave_frequency(
     Ok(frequency * 1000)
 }
 
+/// Holds a curve point at the P-state's clock limit. The evaluated curve moves with temperature
+/// in whole FLL steps, so the limit itself can be missing from it: on a Quadro P5000 the points
+/// around its 3467 MHz limit read 3442 then 3493 MHz in short temperature ranges just above each
+/// voltage step (about 53-55 C). The limit then runs at the voltage of the point above it, which
+/// is the voltage the curve asks for; refusing left the card at its boot clocks.
+fn hold_at_limit(point: VfPair, max_mhz: u16) -> VfPair {
+    VfPair {
+        frequency_mhz: point.frequency_mhz.min(max_mhz),
+        ..point
+    }
+}
+
 /// Derive GP107's active FLL target using the board's boost request and
 /// the actual signed-firmware results. This does not program a clock.
 pub fn boost_operating_point(
@@ -198,10 +210,9 @@ pub fn boost_operating_point(
     if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    let gpc_point = point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?;
-    if gpc_point.1.frequency_mhz > gpc.max_mhz {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
+    let (gpc_program, above) =
+        point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?;
+    let gpc_point = (gpc_program, hold_at_limit(above, gpc.max_mhz));
     // The logic-rail floor also covers the independent video and memory
     // clock programs in NVIDIA's GP107 active descriptor.
     let memory = active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz;
@@ -291,6 +302,50 @@ mod tests {
 
     use super::*;
     use crate::gpu::rom_bit;
+
+    #[test]
+    fn a_curve_that_skips_the_limit_runs_the_limit_at_the_next_voltage() {
+        let pair = |frequency_mhz, voltage_uv| VfPair {
+            frequency_mhz,
+            voltage_uv,
+        };
+        assert_eq!(
+            hold_at_limit(pair(3_493, 943_750), 3_467),
+            pair(3_467, 943_750)
+        );
+        assert_eq!(
+            hold_at_limit(pair(3_467, 931_250), 3_467),
+            pair(3_467, 931_250)
+        );
+        assert_eq!(
+            hold_at_limit(pair(3_214, 862_500), 3_467),
+            pair(3_214, 862_500)
+        );
+    }
+
+    /// The stock P5000 curve with the 3467 MHz point moved one FLL step down, as it is at 53 C.
+    #[test]
+    #[ignore = "requires the Quadro P5000 PROM dump and evaluated curve"]
+    fn p5000_operating_point_survives_a_skipped_limit() {
+        let prom = std::fs::read(std::env::var_os("P5000_PROM_ROM").unwrap()).unwrap();
+        let mut status = std::fs::read(std::env::var_os("P5000_VF_STATUS").unwrap()).unwrap();
+        let mut rom = std::vec![0u8; prom.len()];
+        let len = super::super::gp107_voltage::assemble_prom_image(&prom, &mut rom).unwrap();
+        let rom = &rom[..len];
+        let mut fll = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        let domains = ClockDomains::from_rom(rom).unwrap();
+        gp107_clock_fll::serialize_group(rom, &domains, &mut fll).unwrap();
+        let cool = boost_operating_point(rom, &fll, &status).unwrap();
+        let row = 0x110 + 48 * 0xa0 + 12;
+        assert_eq!(status[row..row + 2], 3_467u16.to_le_bytes());
+        status[row..row + 2].copy_from_slice(&3_442u16.to_le_bytes());
+        let warm = boost_operating_point(rom, &fll, &status).unwrap();
+        assert_eq!(warm.clocks, cool.clocks);
+        assert_eq!(
+            (cool.rail.target_uv, warm.rail.target_uv),
+            (931_250, 943_750)
+        );
+    }
 
     #[test]
     fn gpc_slave_rejects_unrepresentable_pstate_limits() {

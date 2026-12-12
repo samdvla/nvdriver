@@ -196,6 +196,30 @@ impl<'a> ClockDomains<'a> {
         out: &mut [u8],
         gpc_factory_delta_khz: i32,
     ) -> Result<(), NvStatus> {
+        self.serialize_group_inner(out, gpc_factory_delta_khz, false)
+    }
+
+    /// `serialize_group_with_gpc_delta` for a board whose VBIOS offset limits are 0 / 0 (Quadro
+    /// P5000): an explicit user offset of up to the FLL range this driver requests. The row's
+    /// limits are widened to exactly 0..=offset, so it stays consistent with itself the way the
+    /// traced GP102 row is. The caller owns the opt-in.
+    pub fn serialize_group_with_gpc_user_offset(
+        &self,
+        out: &mut [u8],
+        offset_khz: i32,
+    ) -> Result<(), NvStatus> {
+        if !(0..=507_000).contains(&offset_khz) || offset_khz % 1000 != 0 {
+            return Err(invalid());
+        }
+        self.serialize_group_inner(out, offset_khz, true)
+    }
+
+    fn serialize_group_inner(
+        &self,
+        out: &mut [u8],
+        gpc_factory_delta_khz: i32,
+        user_offset: bool,
+    ) -> Result<(), NvStatus> {
         if out.len() != GROUP_BYTES {
             return Err(invalid());
         }
@@ -274,11 +298,16 @@ impl<'a> ClockDomains<'a> {
                 row[0] = 5;
                 row[0x0d] = groups[index];
                 // Two signed 16-bit factory overclock delta limits.
-                let limits = u32::from_le_bytes([record[3], record[4], record[5], record[6]]);
+                let mut limits = u32::from_le_bytes([record[3], record[4], record[5], record[6]]);
                 if index == 0 && gpc_factory_delta_khz != 0 {
                     let min_khz = i32::from(i16::from_le_bytes([record[3], record[4]])) * 1000;
                     let max_khz = i32::from(i16::from_le_bytes([record[5], record[6]])) * 1000;
-                    if !(min_khz..=max_khz).contains(&gpc_factory_delta_khz) {
+                    if user_offset {
+                        if (min_khz, max_khz) != (0, 0) {
+                            return Err(NvStatus::INVALID_ARGUMENT);
+                        }
+                        limits = ((gpc_factory_delta_khz / 1000) as u32) << 16;
+                    } else if !(min_khz..=max_khz).contains(&gpc_factory_delta_khz) {
                         return Err(NvStatus::INVALID_ARGUMENT);
                     }
                     // Observed in stock GP102 mmiotrace CLK_01 dom0+0x24 = 0x000251c0 (+152,000 kHz).
@@ -368,5 +397,37 @@ mod tests {
             domains.serialize_group_with_gpc_delta(&mut out, 3_000_000),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+        // A board with its own limits does not take the user-offset form.
+        assert_eq!(
+            domains.serialize_group_with_gpc_user_offset(&mut out, 102_000),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        // Limits 0 / 0 (Quadro P5000): the plain form refuses any offset, the user form writes
+        // the offset and widens the limits to exactly that.
+        rom[0x307 + 3..0x307 + 7].fill(0);
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        assert_eq!(
+            domains.serialize_group_with_gpc_delta(&mut out, 102_000),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let mut stock = std::vec![0u8; GROUP_BYTES];
+        domains.serialize_group(&mut stock).unwrap();
+        domains
+            .serialize_group_with_gpc_user_offset(&mut out, 102_000)
+            .unwrap();
+        let row = HEADER_BYTES + 0x24;
+        assert_eq!(out[row..row + 4], 102_000u32.to_le_bytes());
+        assert_eq!(out[row + 4..row + 8], [0, 0, 102, 0]);
+        out[row..row + 8].fill(0);
+        assert_eq!(out, stock);
+        domains
+            .serialize_group_with_gpc_user_offset(&mut out, 0)
+            .unwrap();
+        assert_eq!(out, stock);
+        for bad in [-1_000, 500, 508_000] {
+            assert!(domains
+                .serialize_group_with_gpc_user_offset(&mut out, bad)
+                .is_err());
+        }
     }
 }

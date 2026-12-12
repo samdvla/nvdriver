@@ -56,6 +56,8 @@ u32 nv_rs_gp10x_thermal_trip_c(void);
 u32 nv_rs_gp104_mclk_p0_mhz(void);
 u32 nv_rs_gp10x_boost3(void);
 size_t nv_rs_gp10x_boost3_map_copy(u8 *out, size_t cap);
+u32 nv_rs_gp104_gpc_mhz(void);
+size_t nv_rs_gp104_gpc_mhz_map_copy(u8 *out, size_t cap);
 u32 nv_rs_gp10x_boost3_inject_fault(void);
 bool nv_rs_gp10x_boost3_consume_inject_fault(u32 expected);
 size_t nv_rs_gp10x_boost3_inject_fault_map_copy(u8 *out, size_t cap, u32 *gen_out);
@@ -136,5 +138,6 @@ u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 u32 nv_rs_gddr5x_timing_profile(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
+void nv_rs_clock_path_refused_log(void *pci, int error, bool started);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 #endif

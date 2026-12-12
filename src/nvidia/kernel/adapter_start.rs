@@ -66,6 +66,8 @@ unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0() -> u32;
     fn nv_rs_gp10x_mclk_p0_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gp10x_fan_pmu() -> u32;
+    fn nv_rs_gp104_gpc_mhz() -> u32;
+    fn nv_rs_gp104_gpc_mhz_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gp10x_fan_pmu_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gp10x_boost3() -> u32;
     fn nv_rs_gp10x_boost3_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -1675,6 +1677,36 @@ pub(crate) fn effective_gp10x_fan_pmu(pci: *mut core::ffi::c_void) -> u32 {
     )
 }
 
+/// `gp104_gpc_mhz` / `gp104_gpc_mhz_map` for this card (load-time parameters).
+#[inline(never)]
+pub(crate) fn effective_gp104_gpc_mhz(pci: *mut core::ffi::c_void) -> u32 {
+    effective_gp10x_bdf_u32(
+        pci,
+        unsafe { nv_rs_gp104_gpc_mhz() },
+        nv_rs_gp104_gpc_mhz_map_copy,
+    )
+}
+
+/// The opt-in core clock for a Quadro P5000; every other board is `Stock`.
+pub(crate) fn gp104_core_request(
+    pci: *mut core::ffi::c_void,
+    pci_id: u32,
+) -> nv_rs_core::gpu::gp104_core_oc::CoreRequest {
+    use nv_rs_core::gpu::{gp104_core_oc, gp104_mclk::PCI_ID_QUADRO_P5000};
+    if pci_id != PCI_ID_QUADRO_P5000 {
+        return gp104_core_oc::CoreRequest::Stock;
+    }
+    gp104_core_oc::core_request(effective_gp104_gpc_mhz(pci))
+}
+
+/// `gp10x_boost3=1`, or a P5000 core clock request, which needs the same power and temperature
+/// loop and is never applied without it.
+pub(crate) fn boost3_enabled(pci: *mut core::ffi::c_void, pci_id: u32) -> bool {
+    use nv_rs_core::gpu::{gp104_core_oc::CoreRequest, gp10x_boost3::Boost3Mode};
+    Boost3Mode::from_param(effective_gp10x_boost3(pci)) == Boost3Mode::Enable
+        || matches!(gp104_core_request(pci, pci_id), CoreRequest::Target { .. })
+}
+
 #[inline(never)]
 pub(crate) fn effective_gp10x_boost3(pci: *mut core::ffi::c_void) -> u32 {
     effective_gp10x_bdf_u32(
@@ -2859,6 +2891,7 @@ fn try_gp107_runtime_clock(
     use crate::gp107_firmware::{self, Gp107ClockRunError};
     unsafe extern "C" {
         fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
+        fn nv_rs_clock_path_refused_log(pci: *mut core::ffi::c_void, error: i32, started: bool);
     }
     // Applies to every Pascal chip this runtime serves (GP102/GP104/GP106/GP107), not only GP107:
     // with it off the runtime starts on the no-clock path and the card stays at its boot clocks.
@@ -2870,6 +2903,7 @@ fn try_gp107_runtime_clock(
         Ok(prepared) => prepared,
         Err(error) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            unsafe { nv_rs_clock_path_refused_log(pci, error, false) };
             return Ok(false);
         }
     };
@@ -2889,6 +2923,7 @@ fn try_gp107_runtime_clock(
         Ok(()) => Ok(true),
         Err(Gp107ClockRunError::Fallback(error)) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            unsafe { nv_rs_clock_path_refused_log(pci, error, true) };
             Ok(false)
         }
         Err(Gp107ClockRunError::Fatal(error)) => Err(error),

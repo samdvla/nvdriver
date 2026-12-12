@@ -17,7 +17,7 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_core_oc, gp104_mclk, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
@@ -205,17 +205,23 @@ pub(super) fn read_vin_fuses(
     guard: &mut LockedGpuRegisters,
     gp102: bool,
 ) -> Result<gp107_clock_vin::Fuses, i32> {
+    let mut read = |register| match guard.read(register)? {
+        u32::MAX => Err(-5),
+        // A PRI error word would otherwise be taken for calibration data.
+        value if value >> 20 == 0xbad => Err(-5),
+        value => Ok(value),
+    };
     Ok(gp107_clock_vin::Fuses {
         // nvgpu@1ae0167 hw_fuse_gp106.h:139-258 (fuse_vin_cal_*_r).
-        revision: guard.read(0x2164c)?,
-        gpc0: guard.read(0x21650)?,
-        gpc1: guard.read(0x21654)?,
-        gpc2: if gp102 { guard.read(0x21658)? } else { 0 },
-        gpc3: if gp102 { guard.read(0x2165c)? } else { 0 },
-        gpc4: if gp102 { guard.read(0x21660)? } else { 0 },
-        gpc5: if gp102 { guard.read(0x21664)? } else { 0 },
-        shared: guard.read(0x21668)?,
-        sram: guard.read(0x2166c)?,
+        revision: read(0x2164c)?,
+        gpc0: read(0x21650)?,
+        gpc1: read(0x21654)?,
+        gpc2: if gp102 { read(0x21658)? } else { 0 },
+        gpc3: if gp102 { read(0x2165c)? } else { 0 },
+        gpc4: if gp102 { read(0x21660)? } else { 0 },
+        gpc5: if gp102 { read(0x21664)? } else { 0 },
+        shared: read(0x21668)?,
+        sram: read(0x2166c)?,
     })
 }
 
@@ -304,6 +310,7 @@ impl Boost3Box {
         pmgr_status: ImageBuffer,
         last_refresh_ns: u64,
         last_logged_khz: u32,
+        core_target: Option<u16>,
     ) -> Result<Self, NvStatus> {
         let storage = ImageBuffer::allocate(core::mem::size_of::<Boost3State>())
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
@@ -324,6 +331,9 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).faulted).write(false);
             core::ptr::addr_of_mut!((*ptr).inject_transition_56).write(false);
             core::ptr::addr_of_mut!((*ptr).consumed_inject_map_gen).write(None);
+            core::ptr::addr_of_mut!((*ptr).core_target).write(core_target);
+            core::ptr::addr_of_mut!((*ptr).steps).write(gp104_core_oc::StepControl::new());
+            core::ptr::addr_of_mut!((*ptr).step_notes).write(0);
         }
         Ok(Self { storage })
     }
@@ -366,6 +376,11 @@ struct Boost3State {
     faulted: bool,
     inject_transition_56: bool,
     consumed_inject_map_gen: Option<u32>,
+    /// Fixed-voltage boards (`gp104_core_oc`): the GPC2CLK target and the step controller.
+    core_target: Option<u16>,
+    steps: gp104_core_oc::StepControl,
+    /// Operating-point notes this context; the power controller can move all day.
+    step_notes: u32,
 }
 
 impl Boost3State {
@@ -451,10 +466,10 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
 ];
 
 impl BoardGroups {
-    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, boost3_delta_khz: i32) -> Result<Self, i32> {
+    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, boost3_delta_khz: i32, user_offset: bool) -> Result<Self, i32> {
         let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
         gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, boost3_delta_khz)?, rom: image };
+        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, boost3_delta_khz, user_offset)?, rom: image };
         Ok(Self { voltage, clock, gp102 })
     }
 
@@ -491,7 +506,7 @@ impl BoardGroups {
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
             gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
             let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses, 0)?,
+                groups: Self::make_clock_groups(image.bytes(), fuses, 0, false)?,
                 rom: image,
             };
             Ok(Self { voltage, clock, gp102 })
@@ -520,23 +535,25 @@ impl BoardGroups {
             *dst = core::hint::black_box(src);
         }
         drop(assembled);
-        let boost3_delta_khz = if gp10x_boost3::Boost3Mode::from_param(
-            crate::adapter_start::effective_gp10x_boost3(guard.pci_token()),
-        ) == gp10x_boost3::Boost3Mode::Enable
-        {
+        let pci_id = guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+        let request = crate::adapter_start::gp104_core_request(guard.pci_token(), pci_id);
+        let boost3_delta_khz = if matches!(request, gp104_core_oc::CoreRequest::Target { .. }) {
+            gp104_core_oc::offset_khz(request)
+        } else if crate::adapter_start::boost3_enabled(guard.pci_token(), pci_id) {
             let boot0 = guard.read(0x0000_0000)?;
-            let pci_id = guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
             gp10x_boost3::Boost3VbiosConfig::from_rom(image.bytes(), boot0, pci_id)
                 .map_or(0, |cfg| cfg.factory_delta_khz)
         } else {
             0
         };
-        Self::from_image(image, fuses, true, boost3_delta_khz)
+        let user_offset = matches!(request, gp104_core_oc::CoreRequest::Target { .. });
+        Self::from_image(image, fuses, true, boost3_delta_khz, user_offset)
     }
 
     #[inline(never)]
     fn make_clock_groups(
         rom: &[u8], fuses: &gp107_clock_vin::Fuses, boost3_delta_khz: i32,
+        user_offset: bool,
     ) -> Result<ImageBuffer, i32> {
         let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
         let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
@@ -552,6 +569,9 @@ impl BoardGroups {
             let (payload, tail) = rest.split_at_mut(group.bytes);
             rest = tail;
             match group.class {
+                1 if user_offset => {
+                    domains.serialize_group_with_gpc_user_offset(payload, boost3_delta_khz)
+                }
                 1 => domains.serialize_group_with_gpc_delta(payload, boost3_delta_khz),
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
                 3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
@@ -783,15 +803,13 @@ impl BoardGroups {
             )?;
             if group.class == 5 {
                 Self::load_vin(io, transport)?;
-                if self.gp102
-                    && gp10x_boost3::Boost3Mode::from_param(
-                        crate::adapter_start::effective_gp10x_boost3(pci),
-                    ) == gp10x_boost3::Boost3Mode::Enable
-                {
-                    let boot0 = io.register(0x0000_0000)?;
+                if self.gp102 {
                     let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
-                    if gp10x_boost3::boost3_in_scope(boot0, pci_id) {
-                        Self::load_fll(io, transport)?;
+                    if crate::adapter_start::boost3_enabled(pci, pci_id) {
+                        let boot0 = io.register(0x0000_0000)?;
+                        if gp10x_boost3::boost3_in_scope(boot0, pci_id) {
+                            Self::load_fll(io, transport)?;
+                        }
                     }
                 }
             }
@@ -815,7 +833,8 @@ impl BoardGroups {
         fll: &[u8],
         status: &[u8],
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)
+            .inspect_err(|status| io.note(0x4c47_027e, status.0))?;
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
@@ -1521,14 +1540,23 @@ impl Session {
         rated_peak: OperatingPoint,
         initial_uv: u32,
     ) -> Result<Option<Boost3Box>, NvStatus> {
-        if gp10x_boost3::Boost3Mode::from_param(crate::adapter_start::effective_gp10x_boost3(
-            io.aperture.guard.pci_token(),
-        )) != gp10x_boost3::Boost3Mode::Enable
-        {
+        let pci = io.aperture.guard.pci_token();
+        let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+        let request = crate::adapter_start::gp104_core_request(pci, pci_id);
+        if request == gp104_core_oc::CoreRequest::Refused {
+            io.note(0x4c47_0279, crate::adapter_start::effective_gp104_gpc_mhz(pci));
+        }
+        if !crate::adapter_start::boost3_enabled(pci, pci_id) {
             return Ok(None);
         }
+        let core_target = match request {
+            gp104_core_oc::CoreRequest::Target { gpc2_mhz } => {
+                io.note(0x4c47_0278, u32::from(gpc2_mhz) * 1000);
+                Some(gpc2_mhz)
+            }
+            _ => None,
+        };
         let boot0 = io.register(0x0000_0000)?;
-        let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
         let cfg = match gp10x_boost3::Boost3VbiosConfig::from_rom(tables.rom, boot0, pci_id) {
             Ok(cfg) => cfg,
             Err(reason) => {
@@ -1584,15 +1612,26 @@ impl Session {
                 .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let ladder =
             unsafe { &mut *ladder_buf.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
-        let count = match ladder.populate_from_curve(
-            tables.rom,
-            tables.fll,
-            status.bytes(),
-            rated_peak,
-            cfg.factory_delta_khz,
-            vrel_uv,
-        ) {
-            Ok(n) if n >= 2 => n,
+        let populated = if cfg.fixed_voltage {
+            ladder.populate_fixed_voltage(
+                tables.rom, tables.fll, status.bytes(), rated_peak, core_target,
+            )
+        } else {
+            ladder.populate_from_curve(
+                tables.rom,
+                tables.fll,
+                status.bytes(),
+                rated_peak,
+                cfg.factory_delta_khz,
+                vrel_uv,
+            )
+        };
+        if core_target.is_some() && populated == Ok(1) {
+            // The live curve does not have the stock 3467 MHz point at the stock voltage.
+            io.note(0x4c47_027c, rated_peak.rail.target_uv);
+        }
+        let count = match populated {
+            Ok(n) if n >= 2 || cfg.fixed_voltage => n,
             _ => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::LadderBuild as u32);
                 let _ = Self::unload_pmgr_power(io, transport);
@@ -1621,6 +1660,7 @@ impl Session {
             pmgr_status,
             io.clock.monotonic_ns(),
             rated_peak.clocks.gpc_khz,
+            core_target,
         )?))
     }
 
@@ -2200,6 +2240,8 @@ impl ClockHardware {
         self.thermal_guard.reset_context();
         if let Some(b3) = self.boost3.as_mut() {
             b3.gov.reset();
+            b3.steps.reset();
+            b3.step_notes = 0;
             b3.fast_tick_on = false;
             b3.inject_transition_56 = false;
         }
@@ -2328,7 +2370,10 @@ impl ClockHardware {
         force_note: bool,
     ) {
         let rated_power_mw = if let Some(b3) = self.boost3.as_mut() {
-            if force_note || point.clocks.gpc_khz != b3.last_logged_khz {
+            const MAX_STEP_NOTES: u32 = 100;
+            let quiet = b3.cfg.fixed_voltage && b3.step_notes >= MAX_STEP_NOTES;
+            if force_note || (!quiet && point.clocks.gpc_khz != b3.last_logged_khz) {
+                b3.step_notes = b3.step_notes.saturating_add(1);
                 b3.last_logged_khz = point.clocks.gpc_khz;
                 io.note(0x4c47_0268, point.clocks.gpc_khz);
                 io.note(0x4c47_0269, point.rail.target_uv);
@@ -2481,6 +2526,7 @@ impl ClockHardware {
     ) {
         let rated = if let Some(b3) = self.boost3.as_mut() {
             b3.gov.reset();
+            b3.steps.fault();
             b3.rated_point
         } else {
             self.peak
@@ -2525,6 +2571,11 @@ impl ClockHardware {
         let rated_point = b3.rated_point;
         let delta = b3.cfg.factory_delta_khz;
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
+        if b3.cfg.fixed_voltage {
+            return ladder
+                .populate_fixed_voltage(rom, fll, vf_bytes, rated_point, b3.core_target)
+                .map(|_| ());
+        }
         ladder
             .populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)
             .map(|_| ())
@@ -2697,7 +2748,8 @@ impl ClockHardware {
             let Some(b3) = self.boost3.as_mut() else {
                 return;
             };
-            let len = b3.ladder().len();
+            // A fixed-voltage ladder can be one point long; faults still have to count.
+            let len = if cfg.fixed_voltage { b3.ladder().len().max(2) } else { b3.ladder().len() };
             let cap_idx = b3.ladder().cap_index_for_voltage(b3.vrel_uv);
             let outcome = b3.gov.step_checked(
                 temp_c,
@@ -2709,7 +2761,23 @@ impl ClockHardware {
                 cfg.thermal_target_c,
                 self.thermal_guard.p0_denied(),
             );
-            let target = b3.ladder().get(outcome.target_idx).unwrap_or(b3.rated_point);
+            let target = if cfg.fixed_voltage {
+                // The governor above only judges faults and thermal denial here.
+                match (outcome.fail_closed, power_mw, temp_c) {
+                    (false, Some(mw), Some(temp)) => {
+                        let top = b3.ladder().len() as i32 - 1;
+                        let bottom = -(b3.ladder().below_len() as i32);
+                        let position = b3.steps.step(mw, temp, cfg.thermal_target_c, top, bottom);
+                        b3.ladder().at_position(position).unwrap_or(b3.rated_point)
+                    }
+                    _ => {
+                        b3.steps.fault();
+                        b3.rated_point
+                    }
+                }
+            } else {
+                b3.ladder().get(outcome.target_idx).unwrap_or(b3.rated_point)
+            };
             (
                 outcome,
                 target,

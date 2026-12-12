@@ -2097,6 +2097,41 @@ pub(crate) fn prepare_runtime_clock(
     shadow: u64,
     chip: ChipId,
 ) -> Result<(PreparedFirmware, RuntimeClockBoard), i32> {
+    // Nothing is written to the card here, so a failed register or ROM read can simply be
+    // repeated. Every failure notes 0x4c47027d = attempt << 28 | stage << 24 | errno.
+    const ATTEMPTS: u32 = 3;
+    let mut attempt = 1;
+    loop {
+        let mut stage = 0;
+        match prepare_runtime_clock_once(lease, shadow, chip, &mut stage) {
+            Ok(prepared) => return Ok(prepared),
+            Err(error) => {
+                let value = (attempt << 28) | (stage << 24) | (error.unsigned_abs() & 0xff_ffff);
+                unsafe { nv_rs_bringup_note(lease.pci_token(), 0x4c47_027d, value) };
+                // A missing firmware file does not come back.
+                if attempt == ATTEMPTS || error == -2 {
+                    return Err(error);
+                }
+            }
+        }
+        attempt += 1;
+        let mut clock = crate::clock::LinuxClock;
+        let start = clock.monotonic_ns();
+        while clock.monotonic_ns().wrapping_sub(start) < 50_000_000 {
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+    }
+}
+
+/// `stage`: 1 board id, 2 VIN fuses, 3 falcon configuration, 4 VBIOS tables, 5 firmware image.
+#[inline(never)]
+fn prepare_runtime_clock_once(
+    lease: &GpuLease,
+    shadow: u64,
+    chip: ChipId,
+    stage: &mut u32,
+) -> Result<(PreparedFirmware, RuntimeClockBoard), i32> {
+    *stage = 1;
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
     // GP104 (GTX 1070 Ti only) runs the GP102 board path: six VIN fuse words, PROM
@@ -2113,7 +2148,9 @@ pub(crate) fn prepare_runtime_clock(
         let id = guard.read(0x0008_8000)?;
         if !board_ids.contains(&id) { return Err(-95); }
     }
+    *stage = 2;
     let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
+    *stage = 3;
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: guard.read(PMU + 0x108)?,
@@ -2122,6 +2159,7 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
+    *stage = 4;
     let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102) } {
         Ok(board) => board,
         Err(_) if gp102 => {
@@ -2130,6 +2168,7 @@ pub(crate) fn prepare_runtime_clock(
         }
         Err(error) => return Err(error),
     };
+    *stage = 5;
     let firmware = unsafe { prepare_image(chip, pci, shadow, protected, debug, Some(registers))? };
     Ok((firmware, RuntimeClockBoard(board)))
 }
