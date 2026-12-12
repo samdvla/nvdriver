@@ -680,6 +680,18 @@ static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
+static unsigned int legacy_vram_reserve_mb = 0;
+module_param(legacy_vram_reserve_mb, uint, 0444);
+MODULE_PARM_DESC(legacy_vram_reserve_mb, "Opt-in top-of-VRAM reserve in MiB on Maxwell/Pascal boards of 4 GiB and more (0=default 512; accepts 192..512, anything else is noted and ignored)");
+u32 nv_rs_legacy_vram_reserve_mb(void) { return legacy_vram_reserve_mb; }
+static bool legacy_vram_page_reuse = false;
+module_param(legacy_vram_page_reuse, bool, 0444);
+MODULE_PARM_DESC(legacy_vram_page_reuse, "Opt-in reuse of freed channel and group pages on Pascal once the internal VRAM arena is used up (0=never reuse, default)");
+bool nv_rs_legacy_vram_page_reuse(void) { return legacy_vram_page_reuse; }
+static unsigned int pascal_gr_parity = 0;
+module_param(pascal_gr_parity, uint, 0444);
+MODULE_PARM_DESC(pascal_gr_parity, "Opt-in GP102/GP104 graphics setup taken from a stock GP104 trace, bitmask (0=off): 1=handle compute method 0x0228 with data 0, 2=0x419f7c = 0x3c4 before the golden context save, 4=enable bits in 0x418800, 0x41be10 and 0x408804 before the golden context save");
+u32 nv_rs_pascal_gr_parity(void) { return pascal_gr_parity; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
 MODULE_PARM_DESC(vram_limit_mb_map, "Optional per-PCI-BDF downward VRAM ceiling in MiB, e.g. '0000:41:00.0=40960,42:00.0=0' (0=full detected hardware VRAM, #174)");

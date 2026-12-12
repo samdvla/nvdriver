@@ -264,6 +264,59 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// Default top-of-VRAM reserve of `legacy_vram_window` on boards of 4 GiB and more.
+pub const LEGACY_RESERVE_DEFAULT_MB: u32 = 512;
+/// Smallest reserve accepted from `legacy_vram_reserve_mb`. The signed-PMU runtime keeps its
+/// firmware, WPR, PMU and graphics scratch from `top - 128 MiB` up, and the internal allocator
+/// grows down from there to `top - reserve`: 192 leaves it 64 MiB.
+pub const LEGACY_RESERVE_MIN_MB: u32 = 192;
+
+/// True when `legacy_vram_window_reserved` applies `reserve_mb` instead of falling back.
+pub const fn legacy_reserve_ok(vram_bytes: u64, reserve_mb: u32) -> bool {
+    reserve_mb >= LEGACY_RESERVE_MIN_MB
+        && reserve_mb <= LEGACY_RESERVE_DEFAULT_MB
+        && vram_bytes >= 4 << 30
+}
+
+/// `legacy_vram_window` with an opt-in smaller top reserve. `0`, and any value
+/// `legacy_reserve_ok` refuses, give the default window.
+pub const fn legacy_vram_window_reserved(vram_bytes: u64, reserve_mb: u32) -> (u64, u64, u64) {
+    let (cursor, floor, last) = legacy_vram_window(vram_bytes);
+    if !legacy_reserve_ok(vram_bytes, reserve_mb) {
+        return (cursor, floor, last);
+    }
+    let floor = vram_bytes - ((reserve_mb as u64) << 20);
+    (cursor, floor, floor - 1)
+}
+
+/// Freed 4 KiB pages of the internal top-down allocator. A slot of 0 is empty.
+///
+/// Pages are handed out again only when the untouched part of the arena is used up, and in
+/// rotation, so a freed channel's instance page rests as long as possible.
+pub fn take_free_page(slots: &mut [u64], next: &mut usize, in_use: u64) -> Option<u64> {
+    let len = slots.len();
+    for step in 0..len {
+        let index = (*next + step) % len;
+        let page = slots[index];
+        if page != 0 && page != in_use {
+            slots[index] = 0;
+            *next = (index + 1) % len;
+            return Some(page);
+        }
+    }
+    None
+}
+
+/// Instance page FECS still holds as its current context (`0x409b00`: bit 31 valid, bits 27:0
+/// page number), or 0.
+pub const fn fecs_current_page(current_ctx: u32) -> u64 {
+    if current_ctx & 0x8000_0000 == 0 || current_ctx == u32::MAX || current_ctx >> 20 == 0xbad {
+        0
+    } else {
+        ((current_ctx & 0x0fff_ffff) as u64) << 12
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
@@ -769,6 +822,30 @@ mod tests {
                 (16u64 << 30) - (512 << 20) - 1,
             )
         );
+        // Opt-in reserve: default and refused values change nothing; 192 MiB stays below the
+        // firmware area at top - 128 MiB and leaves the allocator 64 MiB.
+        let top = 16u64 << 30;
+        for mb in [0u32, 1, 107, 128, 191, 513, u32::MAX] {
+            assert!(!legacy_reserve_ok(top, mb));
+            assert_eq!(
+                legacy_vram_window_reserved(top, mb),
+                legacy_vram_window(top)
+            );
+        }
+        assert_eq!(
+            legacy_vram_window_reserved(top, 512),
+            legacy_vram_window(top)
+        );
+        assert_eq!(
+            legacy_vram_window_reserved(1 << 30, 192),
+            legacy_vram_window(1 << 30)
+        );
+        let (cursor, floor, last) = legacy_vram_window_reserved(top, 192);
+        assert_eq!(cursor, legacy_vram_window(top).0);
+        assert_eq!(floor, top - (192 << 20));
+        assert_eq!(last, floor - 1);
+        assert_eq!((top - (128 << 20)) - floor, 64 << 20);
+
         for mb in [16u64, 64, 128, 256, 512, 4096] {
             let limit = mb << 20;
             let (cursor, floor, video_last) = legacy_vram_window(limit);
@@ -776,5 +853,22 @@ mod tests {
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
         }
+    }
+
+    #[test]
+    fn freed_pages_rotate_and_skip_the_context_fecs_holds() {
+        let mut slots = [0x1000u64, 0x2000, 0, 0x3000];
+        let mut next = 0;
+        assert_eq!(take_free_page(&mut slots, &mut next, 0x1000), Some(0x2000));
+        assert_eq!(take_free_page(&mut slots, &mut next, 0x1000), Some(0x3000));
+        assert_eq!(take_free_page(&mut slots, &mut next, 0x1000), None);
+        assert_eq!(take_free_page(&mut slots, &mut next, 0), Some(0x1000));
+        assert_eq!(slots, [0; 4]);
+        assert_eq!(take_free_page(&mut [], &mut next, 0), None);
+        // P5000 trace: 0x409b00 = 0x803fda45.
+        assert_eq!(fecs_current_page(0x803f_da45), 0x3_fda4_5000);
+        assert_eq!(fecs_current_page(0x003f_da45), 0);
+        assert_eq!(fecs_current_page(u32::MAX), 0);
+        assert_eq!(fecs_current_page(0xbadf_1100), 0);
     }
 }

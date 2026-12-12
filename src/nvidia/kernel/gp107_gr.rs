@@ -207,6 +207,14 @@ impl GoldenInit {
         for record in records {
             guard.write(word(&record[..4]), word(&record[8..]))?;
         }
+        let gp102_gp104 = matches!(self.chip, ChipId::Gp102 | ChipId::Gp104);
+        if gp102_gp104 && super::adapter_start::pascal_gr_parity(super::adapter_start::GR_PARITY_419F7C) {
+            // Last non-zero word the stock driver has in its context load list and `sw_ctx` does
+            // not (P5000 trace line 1049242 and every later load).
+            let before = guard.read(0x419f7c)?;
+            guard.write(0x419f7c, 0x3c4)?;
+            unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0250, before) };
+        }
         wait_graphics(guard, GR_STATUS, 1)?;
         let saved_timeout = guard.read(IDLE_TIMEOUT)?;
         guard.write(IDLE_TIMEOUT, 0)?;
@@ -228,8 +236,25 @@ impl GoldenInit {
             }
             guard.write(0x404488, 0x8000_0000 | word(&record[..4]))?;
         }
+        // The stock driver sets one enable bit in each of three registers around the 0x419a3c
+        // write, in this order (P5000 trace lines 1053457-1053464, every load).
+        let enable_bits = gp102_gp104
+            && super::adapter_start::pascal_gr_parity(super::adapter_start::GR_PARITY_ENABLE_BITS);
+        if enable_bits {
+            set_bits(guard, 0x418800, 1 << 21)?;
+            set_bits(guard, 0x41be10, 1 << 23)?;
+        }
         let value = guard.read(0x419a3c)?;
         guard.write(0x419a3c, value & !0x14)?;
+        if enable_bits {
+            set_bits(guard, 0x408804, 1 << 26)?;
+            for (note, register) in
+                [(0x4c47_0251, 0x418800), (0x4c47_0252, 0x41be10), (0x4c47_0253, 0x408804)]
+            {
+                let after = guard.read(register)?;
+                unsafe { nv_rs_bringup_note(guard.pci_token(), note, after) };
+            }
+        }
         if chip_gr(self.chip).r408840 {
             let value = guard.read(0x408840)?;
             guard.write(0x408840, value & !3)?;
