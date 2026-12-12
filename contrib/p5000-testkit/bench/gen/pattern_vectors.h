@@ -86,3 +86,17 @@ static const struct { unsigned gtid, iters; uint64_t mask, want; } GATHER_VEC[] 
     {7u, 64u, 0x7ffffffull, 0x1151209ceull},
     {327679u, 256u, 0xfffffffull, 0x81f4ca22dull},
 };
+static const struct { unsigned gtid, iters; uint32_t seed, want; } SOAK_VEC[] = {
+    {0u, 0u, 0x00000000u, 0x33265b52u},
+    {0u, 1u, 0x00000000u, 0x387325e7u},
+    {1u, 7u, 0x1234abcdu, 0x7ff082cdu},
+    {163839u, 64u, 0x00000005u, 0x1ef37fa3u},
+    {77u, 500u, 0x00000009u, 0x9cf710abu},
+};
+static const struct { unsigned gtid, iters; uint32_t seed, want; } INT8_VEC[] = {
+    {0u, 0u, 0x00000000u, 0x00000000u},
+    {0u, 1u, 0x00000000u, 0xa22e242fu},
+    {1u, 7u, 0x1234abcdu, 0xdf5e8e16u},
+    {163839u, 64u, 0x00000005u, 0xafd36accu},
+    {77u, 500u, 0x00000009u, 0xa206ca10u},
+};

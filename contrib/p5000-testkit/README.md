@@ -22,23 +22,37 @@ Compute is unchanged (about 8,000 GFLOPS FP32).
 
 ## Real model: Qwen4-35B-A3B on two cards
 
-Same guest, same llama.cpp-pascal build (tensor split, MTP drafts, ctx 262144), temperature 1.0:
+Same guest, same llama.cpp-pascal build (tensor split, MTP drafts, ctx 262144), temperature 1.0, tok/s:
 
-| Test | stock tok/s (ms/step) | this branch at 5310 MHz | change |
+| Test | stock | memory 5310 | memory 5310 + core 1911 |
 |---|---|---|---|
-| prose | 102.3 (22.18) | 110.0 (20.63) | +7.5 % |
-| code | 115.2 (24.12) | 122.9 (22.61) | +6.7 % |
-| edit | 156.4 (37.99) | 164.9 (36.03) | +5.4 % |
-| 7 prose prompts | 93.0 (22.09) | 99.9 (20.56) | +7.4 % |
-| 3 code prompts | 112.9 (24.10) | 120.3 (22.60) | +6.6 % |
+| prose | 101.9 | 109.6 | 112.8 (+10.7 %) |
+| code | 114.1 | 123.4 | 125.5 (+10.0 %) |
+| edit | 156.5 | 165.0 | 170.3 (+8.8 %) |
+| prefill of 258,098 tokens | 667 | 686 | 710 (+6.4 %) |
+| generation at that depth | 61.3 | 65.4 | 66.6 (+8.6 %) |
 
-Greedy output on three prompts (608 tokens) was identical to stock, including the top-10 probabilities.
+Greedy answers were bit-identical to stock, both on a fresh server and after the 258k fill, and the 40-question retrieval
+test scored 40/40. A 2.5 hour run at 1911 / 5310 finished without a driver error (73 C maximum).
+
+## Core clock
+
+The VBIOS caps the core at 1733 MHz. `gp104_gpc_mhz` raises it in 12.66 MHz steps at the voltage the card's own curve uses for
+1733 MHz (no added voltage). Too high shows up as silently wrong results, so climb in steps and stop at the first mismatch:
+
+```sh
+./core-ladder.sh $C 0 60 1759 1784 1809 1835 1860 1885 1911     # card, memory MHz (0 = stock), seconds, core steps
+```
+
+It stops by itself. Back off two steps from the highest clean one. Both of our cards passed 1911, the highest step we tried.
 
 ## Known problems
 
+- **Power.** The 180 W cap works only with `gp10x_boost3=1` or `gp104_gpc_mhz` set. It reacts with a short delay: in the model run
+  samples reached 208 W and 5 % were above about 190 W.
 - **Above the declared limit.** The VBIOS lists 2500-5000 MHz for the memory PLL. 5310 passed every test on two cards
   but is outside that; long-term wear is unknown. 4957 is the highest step inside it (not tested).
-- Only run inside a VM so far, for under an hour at a time. No install on a host, no long soak with a model.
+- Only run inside a VM so far, longest run 2.8 hours. No install on a host.
 - Random access (gather) is 6.6 GB/s against 10.8 on stock; cause unknown, no token cost seen at equal clocks on one card.
 - 16,192 MiB usable per card with `legacy_vram_reserve_mb=192` (stock 16,266).
 - `gddr5x_timing_profile` corrupts memory on this board. Leave it at 0.
@@ -77,7 +91,7 @@ cd contrib/p5000-testkit; C=0000:02:00.0            # your card
 nvidia-smi -i $C -pm 0
 MEMTEST_PASSES=5 ./run-test.sh stock $C             # reference in the same guest
 ./return-to-host.sh $C                              # gate: the card must come back to the stock driver
-P="gp104_runtime_boost=1 gp10x_mclk_p0=3 gp10x_fan_pmu=3 legacy_vram_page_reuse=1 legacy_vram_reserve_mb=192"
+P="gp104_runtime_boost=1 gp10x_mclk_p0=3 gp10x_fan_pmu=3 gp10x_boost3=1 legacy_vram_page_reuse=1 legacy_vram_reserve_mb=192"
 MEMTEST_PASSES=5 ./run-test.sh D $C $P gp104_mclk_p0_mhz=0      # 4513
 MEMTEST_PASSES=5 ./run-test.sh D $C $P gp104_mclk_p0_mhz=4779
 MEMTEST_PASSES=5 ./run-test.sh D $C $P gp104_mclk_p0_mhz=5044

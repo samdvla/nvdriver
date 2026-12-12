@@ -8,6 +8,14 @@
  * Env:   BENCH_FORCE_PTX=1  use the PTX-JIT module for every test
  *        BENCH_NO_NVML=1    skip NVML queries
  *        BENCH_SECONDS=s    target seconds per timed FMA rep (default 0.8)
+ *        CORE_SOAK_SECONDS=s  core-clock error test under load (default 5, 0 = skip): every thread's
+ *                           checksum is compared, 64-iteration runs against the host FMA model and
+ *                           long runs against the first long run
+ *        CORE_SOAK_MODE=m   light (default): the exact FMA test at low occupancy, aimed at 110-140 W
+ *                           so the 180 W limit does not move the clock; heavy: same test, full
+ *                           occupancy; int8: dp4a 8-bit dot products (llama.cpp's Pascal path)
+ *        CORE_SOAK_THREADS=n, CORE_SOAK_BLOCKS_PER_SM=n  occupancy, to tune the power of a mode
+ *                           (light 128 x 1, heavy and int8 256 x 32)
  *        MEMTEST_PASSES=n   VRAM pattern test passes over all free memory (default 1, 0 = skip);
  *                           pass k uses pattern MEMTEST_ORDER[k % 5]: random, address,
  *                           inverted address, walking 1, walking 0
@@ -243,7 +251,7 @@ static void hwmon_sample(const char *tag) {
 /* ---------------- tests ---------------- */
 static CUmodule mod_cubin, mod_ptx, mod;
 static CUfunction k_vfill, k_saxpy, k_reduce, k_copy, k_spin, k_fma;
-static CUfunction k_mt_write, k_mt_check, k_fill_index, k_gather, k_read_sum, k_fill_v4;
+static CUfunction k_soak, k_int8, k_mt_write, k_mt_check, k_fill_index, k_gather, k_read_sum, k_fill_v4;
 static int sm_count = 1;
 
 static int get_fns(CUmodule m) {
@@ -253,6 +261,8 @@ static int get_fns(CUmodule m) {
     CK(p_cuModuleGetFunction(&k_copy, m, "copy_f4"));
     CK(p_cuModuleGetFunction(&k_spin, m, "spin_clock"));
     CK(p_cuModuleGetFunction(&k_fma, m, "fma_burn"));
+    CK(p_cuModuleGetFunction(&k_soak, m, "core_soak"));
+    CK(p_cuModuleGetFunction(&k_int8, m, "int8_soak"));
     CK(p_cuModuleGetFunction(&k_mt_write, m, "memtest_write"));
     CK(p_cuModuleGetFunction(&k_mt_check, m, "memtest_check"));
     CK(p_cuModuleGetFunction(&k_fill_index, m, "fill_index_u64"));
@@ -597,6 +607,70 @@ static uint64_t gather_model(unsigned gtid, unsigned iters, uint64_t mask) {
     return acc;
 }
 
+/* Host model of one core_soak thread (fmaf is correctly rounded, like the GPU's fma.rn). */
+static uint32_t soak_model(uint32_t gtid, unsigned iters, uint32_t seed) {
+    const uint32_t ab = 0x3FCF1BBDu, bb = 0x3F3504F3u, cb = 0x3EAAAAABu;
+    float A, B, C, x[4];
+    uint32_t h[4];
+    memcpy(&A, &ab, 4);
+    memcpy(&B, &bb, 4);
+    memcpy(&C, &cb, 4);
+    for (uint32_t k = 0; k < 4; k++) {
+        h[k] = ((gtid * 0x9E3779B1u + k * 0x01000193u) ^ seed) * 0x7FEB352Du;
+        uint32_t t = (h[k] >> 9) | 0x3F800000u;
+        memcpy(&x[k], &t, 4);
+    }
+    for (unsigned i = 0; i < iters; i++)
+        for (int k = 0; k < 4; k++) {
+            float a = fmaf(x[k], A, B);
+            float b = fmaf(a, C, x[k]);
+            float c = fmaf(b, B, a);
+            uint32_t t;
+            memcpy(&t, &c, 4);
+            h[k] = (h[k] ^ t) * 0x9E3779B1u;
+            t = (t & 0x7FFFFFu) | 0x3F800000u;
+            memcpy(&x[k], &t, 4);
+        }
+    uint32_t r = (h[0] ^ h[1]) * 0x7FEB352Du;
+    r = (r ^ h[2]) * 0x846CA68Bu;
+    return r ^ h[3];
+}
+
+static uint32_t dp4a_model(uint32_t a, uint32_t b, uint32_t c, int is_signed) {
+    for (int i = 0; i < 32; i += 8) {
+        int32_t x = (a >> i) & 0xff, y = (b >> i) & 0xff;
+        if (is_signed) {
+            x = (x ^ 0x80) - 0x80;
+            y = (y ^ 0x80) - 0x80;
+        }
+        c += (uint32_t)(x * y);
+    }
+    return c;
+}
+
+/* Host model of one int8_soak thread. */
+static uint32_t int8_model(uint32_t gtid, unsigned iters, uint32_t seed) {
+    uint32_t a[4], b[4], h[4];
+    for (uint32_t k = 0; k < 4; k++) {
+        a[k] = ((gtid * 0x9E3779B1u + k * 0x01000193u) ^ seed) * 0x7FEB352Du;
+        b[k] = a[k] * 0x846CA68Bu;
+        h[k] = a[k];
+    }
+    for (unsigned i = 0; i < iters; i++)
+        for (int k = 0; k < 4; k++) {
+            uint32_t t1 = dp4a_model(a[k], b[k], h[k], 1);
+            uint32_t t2 = dp4a_model(b[k], t1, a[k], 0);
+            uint32_t t3 = dp4a_model(t1, t2, b[k], 1);
+            a[k] = (t2 + i) * 0x9E3779B1u;
+            b[k] = (a[k] >> 15) ^ t3;
+            h[k] = (h[k] ^ t3 ^ t1) * 0x7FEB352Du;
+        }
+    for (int k = 0; k < 4; k++) h[k] ^= a[k];
+    uint32_t r = (h[0] ^ h[1]) * 0x7FEB352Du;
+    r = (r ^ h[2]) * 0x846CA68Bu;
+    return r ^ h[3];
+}
+
 /* Bytes the memtest asks for: free minus the reserve, rounded down to 2 MiB; 0 if none. */
 static size_t memtest_request(size_t freeb, size_t reserve_mb) {
     size_t reserve = reserve_mb << 20;
@@ -620,6 +694,118 @@ static unsigned long env_ul(const char *name, unsigned long dflt) {
 }
 
 #ifndef P5000_BENCH_SELFTEST
+/* ---------------- core-clock soak ---------------- */
+static double soak_seconds, soak_max_w, soak_min_mhz, soak_avg_mhz, soak_avg_w;
+static const char *soak_mode = "none";
+static unsigned long long soak_values, soak_bad;
+
+static int soak_run(CUfunction fn, unsigned threads, CUdeviceptr out, unsigned blocks, unsigned iters, uint32_t seed, uint32_t *h) {
+    void *a[] = {&out, &iters, &seed};
+    CK(p_cuLaunchKernel(fn, blocks, 1, 1, threads, 1, 1, 0, NULL, a, NULL));
+    CK(p_cuCtxSynchronize());
+    CK(p_cuMemcpyDtoH(h, out, (size_t)blocks * threads * 4));
+    return 0;
+}
+
+static int core_soak(void) {
+    double want_s = getenv("CORE_SOAK_SECONDS") ? atof(getenv("CORE_SOAK_SECONDS")) : 5.0;
+    if (want_s <= 0) {
+        printf("BENCH core_soak skipped\n");
+        return 0;
+    }
+    const char *mode = getenv("CORE_SOAK_MODE");
+    if (!mode || !*mode) mode = "light";
+    int light = strcmp(mode, "light") == 0, int8 = strcmp(mode, "int8") == 0;
+    if (!light && !int8 && strcmp(mode, "heavy") != 0) {
+        fail("CORE_SOAK_MODE must be light, heavy or int8");
+        return -1;
+    }
+    soak_mode = light ? "light" : int8 ? "int8" : "heavy";
+    CUfunction fn = int8 ? k_int8 : k_soak;
+    unsigned threads = (unsigned)env_ul("CORE_SOAK_THREADS", light ? 128 : 256);
+    unsigned per_sm = (unsigned)env_ul("CORE_SOAK_BLOCKS_PER_SM", light ? 1 : 32);
+    if (threads < 1 || threads > 1024 || per_sm < 1 || per_sm > 64) {
+        fail("CORE_SOAK_THREADS must be 1..1024, CORE_SOAK_BLOCKS_PER_SM 1..64");
+        return -1;
+    }
+    unsigned blocks = (unsigned)sm_count * per_sm, total = blocks * threads;
+    CUdeviceptr out = 0;
+    CK(p_cuMemAlloc(&out, (size_t)total * 4));
+    uint32_t *h = malloc((size_t)total * 4), *model = malloc((size_t)total * 4), *ref = malloc((size_t)total * 4);
+    if (!h || !model || !ref) { fail("malloc core_soak"); return -1; }
+    const uint32_t seed = 0x5eed1733u;
+    for (unsigned i = 0; i < total; i++) model[i] = int8 ? int8_model(i, 64, seed) : soak_model(i, 64, seed);
+
+    /* Size the long run to about 0.25 s. */
+    unsigned iters = 20000;
+    if (soak_run(fn, threads, out, blocks, iters, seed, ref)) return -1;
+    double t0 = now_s();
+    if (soak_run(fn, threads, out, blocks, iters, seed, ref)) return -1;
+    double t = now_s() - t0, scaled = iters * 0.25 / (t > 1e-6 ? t : 1e-6);
+    iters = scaled < 1000 ? 1000 : scaled > 5e7 ? 50000000u : (unsigned)scaled;
+
+    unsigned long long launches = 0, bad_model = 0, bad_ref = 0;
+    double start = now_s(), last = start, best_rate = 0, worst_rate = 1e30, sum_mhz = 0, sum_w = 0;
+    unsigned long long n_mhz = 0, n_w = 0;
+    while (now_s() - start < want_s && !g_stop) {
+        if (soak_run(fn, threads, out, blocks, 64, seed, h)) return -1;
+        for (unsigned i = 0; i < total; i++) bad_model += h[i] != model[i];
+        soak_values += total;
+        t0 = now_s();
+        uint32_t *dst = launches ? h : ref;
+        uint32_t long_seed = seed;
+        void *la[] = {&out, &iters, &long_seed};
+        CK(p_cuLaunchKernel(fn, blocks, 1, 1, threads, 1, 1, 0, NULL, la, NULL));
+        usleep(120000); /* sample in the middle of the run, not between kernels */
+        unsigned clk = 0, temp = 0, mw = 0;
+        if (nvml_ok) {
+            n_clock(nvml_dev, 1, &clk);
+            if (n_temp) n_temp(nvml_dev, 0, &temp);
+            if (n_power) n_power(nvml_dev, &mw);
+        }
+        CK(p_cuCtxSynchronize());
+        CK(p_cuMemcpyDtoH(dst, out, (size_t)total * 4));
+        if (clk) {
+            sum_mhz += clk;
+            n_mhz++;
+            if (soak_min_mhz == 0 || clk < soak_min_mhz) soak_min_mhz = clk;
+        }
+        if (mw) {
+            sum_w += mw / 1000.0;
+            n_w++;
+            if (mw / 1000.0 > soak_max_w) soak_max_w = mw / 1000.0;
+        }
+        double rate = iters / (now_s() - t0);
+        if (rate > best_rate) best_rate = rate;
+        if (rate < worst_rate) worst_rate = rate;
+        if (launches) {
+            for (unsigned i = 0; i < total; i++) bad_ref += h[i] != ref[i];
+            soak_values += total;
+        }
+        launches++;
+        if (now_s() - last >= 5.0 || launches == 2) {
+            printf("BENCH core_soak t=%.0f launches=%llu bad_vs_model=%llu bad_vs_first=%llu sm_mhz=%u temp_c=%u "
+                   "power_w=%.1f\n", now_s() - start, launches, bad_model, bad_ref, clk, temp, mw / 1000.0);
+            last = now_s();
+        }
+    }
+    soak_seconds = now_s() - start;
+    soak_avg_mhz = n_mhz ? sum_mhz / n_mhz : 0;
+    soak_avg_w = n_w ? sum_w / n_w : 0;
+    soak_bad = bad_model + bad_ref;
+    printf("BENCH core_soak done mode=%s threads=%u blocks_per_sm=%u seconds=%.1f sm_mhz_avg=%.1f sm_mhz_min=%.0f "
+           "power_w_avg=%.1f power_w_max=%.1f launches=%llu iters=%u values=%llu mismatches=%llu "
+           "iters_per_s_best=%.0f worst=%.0f %s\n", soak_mode, threads, per_sm, soak_seconds, soak_avg_mhz,
+           soak_min_mhz, soak_avg_w, soak_max_w, launches, iters, soak_values, soak_bad, best_rate,
+           worst_rate, soak_bad ? "FAIL" : "ok");
+    if (soak_bad) fail("core_soak mismatch (core clock or logic error)");
+    p_cuMemFree(out);
+    free(h);
+    free(model);
+    free(ref);
+    return 0;
+}
+
 /* ---------------- streaming read / write ---------------- */
 static double stream_read_gbs, stream_write_gbs;
 
@@ -821,6 +1007,12 @@ int main(void) {
         T(pat(PAT_VEC[k].i, PAT_VEC[k].mode, PAT_VEC[k].seed) == PAT_VEC[k].want);
     for (size_t k = 0; k < sizeof GATHER_VEC / sizeof GATHER_VEC[0]; k++)
         T(gather_model(GATHER_VEC[k].gtid, GATHER_VEC[k].iters, GATHER_VEC[k].mask) == GATHER_VEC[k].want);
+    for (size_t k = 0; k < sizeof SOAK_VEC / sizeof SOAK_VEC[0]; k++)
+        T(soak_model(SOAK_VEC[k].gtid, SOAK_VEC[k].iters, SOAK_VEC[k].seed) == SOAK_VEC[k].want);
+    for (size_t k = 0; k < sizeof INT8_VEC / sizeof INT8_VEC[0]; k++)
+        T(int8_model(INT8_VEC[k].gtid, INT8_VEC[k].iters, INT8_VEC[k].seed) == INT8_VEC[k].want);
+    T(dp4a_model(0x807F01FFu, 0x80FF02FFu, 5, 1) == (uint32_t)(5 + 16384 - 127 + 2 + 1));
+    T(dp4a_model(0x807F01FFu, 0x80FF02FFu, 5, 0) == 5u + 16384u + 32385u + 2u + 65025u);
     /* walking patterns cover all 32 bits once per 32 words; random differs per seed */
     uint32_t or1 = 0, and0 = 0xFFFFFFFFu;
     for (uint64_t i = 64; i < 96; i++) or1 |= pat(i, 2, 0), and0 &= pat(i, 3, 0);
@@ -931,6 +1123,7 @@ int main(int argc, char **argv) {
         if (smoke()) break;
         if (fma_bench()) break;
         if (spin_bench()) break;
+        if (core_soak()) break;
         if (bw_bench()) break;
         if (stream_bench()) break;
         if (gather_bench()) break;
@@ -949,12 +1142,15 @@ int main(int argc, char **argv) {
            "\"dtod_ce_GBps\":%.1f,\"dtod_kernel_GBps\":%.1f,\"h2d_pinned_GBps\":%.2f,\"d2h_pinned_GBps\":%.2f,"
            "\"h2d_pageable_GBps\":%.2f,\"d2h_pageable_GBps\":%.2f,\"read_GBps\":%.1f,\"write_GBps\":%.1f,"
            "\"gather_GBps\":%.2f,\"gather_ns_per_access\":%.4f,\"memtest_passes\":%lu,\"memtest_bytes\":%llu,"
-           "\"memtest_mismatches\":%llu,\"stopped_early\":%s,\"error\":\"%s\"}\n",
+           "\"memtest_mismatches\":%llu,\"core_soak_seconds\":%.1f,\"core_soak_values\":%llu,"
+           "\"core_soak_mismatches\":%llu,\"core_soak_min_sm_mhz\":%.0f,\"core_soak_avg_sm_mhz\":%.1f,"
+           "\"core_soak_mode\":\"%s\",\"core_soak_avg_power_w\":%.1f,\"core_soak_max_power_w\":%.1f,"
+           "\"stopped_early\":%s,\"error\":\"%s\"}\n",
            passed ? "true" : "false", name, busid, ccmaj, ccmin, sm_count, cubin_ok ? "true" : "false",
            ptx_ok ? "true" : "false", best_gflops, best_gflops * 1e3 / (2.0 * sm_count * 128.0), fma_sm_mhz_gt,
            spin_mhz_host, spin_mhz_gt, d2d_copy_gbs, d2d_kernel_gbs, h2d_pinned, d2h_pinned, h2d_pageable,
            d2h_pageable, stream_read_gbs, stream_write_gbs, gather_gbs, gather_ns, memtest_passes_done, memtest_bytes,
-           memtest_bad, g_stop ? "true" : "false", g_failmsg);
+           memtest_bad, soak_seconds, soak_values, soak_bad, soak_min_mhz, soak_avg_mhz, soak_mode, soak_avg_w, soak_max_w, g_stop ? "true" : "false", g_failmsg);
     return passed ? 0 : 1;
 }
 #endif /* P5000_BENCH_SELFTEST */

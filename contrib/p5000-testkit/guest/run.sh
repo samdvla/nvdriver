@@ -42,7 +42,7 @@ timeout 30 /usr/bin/nvidia-smi 2>&1 | head -25
 timeout 30 /usr/bin/nvidia-smi -q -d CLOCK,PERFORMANCE,POWER,TEMPERATURE 2>&1 | head -90
 
 echo "=== KIT bench"
-timeout 240 /repo/bin/p5000-bench "$BDF"
+timeout ${BENCH_TIMEOUT:-240} /repo/bin/p5000-bench "$BDF"
 RC=$?
 echo "=== KIT bench rc=$RC"
 

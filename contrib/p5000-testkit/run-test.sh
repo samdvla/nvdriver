@@ -25,7 +25,7 @@ EXTRA=${*:-}
 TIMEOUT=${TIMEOUT:-480}
 
 [ "$(id -u)" = 0 ] || die "run as root"
-case "$MODE" in A|B|C|D|E|F|stock) ;; *) die "mode must be A-E or stock" ;; esac
+case "$MODE" in A|B|C|D|E|F|G|H|I|stock) ;; *) die "mode must be A-E or stock" ;; esac
 case "$BDF" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].0) ;; *) die "bdf must look like 0000:02:00.0" ;; esac
 DEV=/sys/bus/pci/devices/$BDF
 [ -e "$DEV" ] || die "$BDF not present"
@@ -116,7 +116,7 @@ if [ -n "${TRACE:-}" ]; then
 fi
 
 # ---- environment for the guest benchmark (guest/run.sh sources guest/env.sh) ----
-{ echo "export MEMTEST_PASSES=${MEMTEST_PASSES:-1}"; [ -n "${LLM_DIR:-}" ] && echo "export LLM_DIR=$LLM_DIR"; [ -n "${REGDUMP:-}" ] && echo "export REGDUMP=1"; [ -n "${DUO:-}" ] && echo "export DUO=$DUO DUO_FORCE=${DUO_FORCE:-}"; true; } > guest/env.sh
+{ echo "export MEMTEST_PASSES=${MEMTEST_PASSES:-1} CORE_SOAK_SECONDS=${CORE_SOAK_SECONDS:-5} CORE_SOAK_MODE=${CORE_SOAK_MODE:-light} BENCH_TIMEOUT=${BENCH_TIMEOUT:-240}"; [ -n "${CORE_SOAK_THREADS:-}" ] && echo "export CORE_SOAK_THREADS=$CORE_SOAK_THREADS"; [ -n "${CORE_SOAK_BLOCKS_PER_SM:-}" ] && echo "export CORE_SOAK_BLOCKS_PER_SM=$CORE_SOAK_BLOCKS_PER_SM"; [ -n "${LLM_DIR:-}" ] && echo "export LLM_DIR=$LLM_DIR"; [ -n "${REGDUMP:-}" ] && echo "export REGDUMP=1"; [ -n "${DUO:-}" ] && echo "export DUO=$DUO DUO_FORCE=${DUO_FORCE:-} DUO_LABEL=${DUO_LABEL:-} NEEDLE=${NEEDLE:-} SOAK_MIN=${SOAK_MIN:-}"; true; } > guest/env.sh
 HOMEARG=""; [ -n "${LLM_DIR:-}" ] && HOMEARG="--home-mount $LLM_DIR"
 
 # ---- run ----

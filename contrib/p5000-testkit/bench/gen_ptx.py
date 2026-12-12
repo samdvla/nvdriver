@@ -464,6 +464,128 @@ FV_DONE:
 extra.append("".join(g))
 
 
+# core_soak: core-clock error detector. 4 independent chains per thread; each step is three FMAs
+# whose result is folded back into [1, 2), and every intermediate goes into an integer checksum.
+# The fold is chaotic and the checksum is a bijection of its past, so one wrong bit anywhere
+# changes the thread's final word. No memory traffic except one 4-byte store per thread.
+SOAK_A, SOAK_B, SOAK_C = 0x3FCF1BBD, 0x3F3504F3, 0x3EAAAAAB
+so = ["""
+.visible .entry core_soak(.param .u64 p_out, .param .u32 p_iters, .param .u32 p_seed)
+{
+    .reg .f32 %f<40>;
+""" + REGS + """    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r10, [p_iters];
+    ld.param.u32 %r11, [p_seed];
+    cvta.to.global.u64 %rd1, %rd1;
+""" + GRID_PROLOGUE + """    cvt.u32.u64 %%r12, %%rd10;
+    mov.f32 %%f30, 0f%08X;
+    mov.f32 %%f31, 0f%08X;
+    mov.f32 %%f32, 0f%08X;
+    mov.u32 %%r14, 0;
+""" % (SOAK_A, SOAK_B, SOAK_C)]
+for k in range(4):
+    so.append("""    mul.lo.u32 %%r%(h)d, %%r12, 0x9E3779B1;
+    add.u32 %%r%(h)d, %%r%(h)d, %(c)d;
+    xor.b32 %%r%(h)d, %%r%(h)d, %%r11;
+    mul.lo.u32 %%r%(h)d, %%r%(h)d, 0x7FEB352D;
+    shr.u32 %%r%(t)d, %%r%(h)d, 9;
+    or.b32 %%r%(t)d, %%r%(t)d, 0x3F800000;
+    mov.b32 %%f%(x)d, %%r%(t)d;
+""" % {"h": 20 + k, "t": 30 + k, "x": 1 + k, "c": k * 0x01000193})
+so.append("""CS_LOOP:
+    setp.ge.u32 %p1, %r14, %r10;
+    @%p1 bra CS_DONE;
+""")
+for k in range(4):
+    so.append("    fma.rn.f32 %%f%d, %%f%d, %%f30, %%f31;\n" % (5 + k, 1 + k))
+for k in range(4):
+    so.append("    fma.rn.f32 %%f%d, %%f%d, %%f32, %%f%d;\n" % (9 + k, 5 + k, 1 + k))
+for k in range(4):
+    so.append("    fma.rn.f32 %%f%d, %%f%d, %%f31, %%f%d;\n" % (13 + k, 9 + k, 5 + k))
+for k in range(4):
+    so.append("""    mov.b32 %%r%(t)d, %%f%(z)d;
+    xor.b32 %%r%(h)d, %%r%(h)d, %%r%(t)d;
+    mul.lo.u32 %%r%(h)d, %%r%(h)d, 0x9E3779B1;
+    and.b32 %%r%(t)d, %%r%(t)d, 0x7FFFFF;
+    or.b32 %%r%(t)d, %%r%(t)d, 0x3F800000;
+    mov.b32 %%f%(x)d, %%r%(t)d;
+""" % {"h": 20 + k, "t": 30 + k, "x": 1 + k, "z": 13 + k})
+so.append("""    add.u32 %r14, %r14, 1;
+    bra.uni CS_LOOP;
+CS_DONE:
+    xor.b32 %r20, %r20, %r21;
+    mul.lo.u32 %r20, %r20, 0x7FEB352D;
+    xor.b32 %r20, %r20, %r22;
+    mul.lo.u32 %r20, %r20, 0x846CA68B;
+    xor.b32 %r20, %r20, %r23;
+    shl.b64 %rd12, %rd10, 2;
+    add.u64 %rd13, %rd1, %rd12;
+    st.global.u32 [%rd13], %r20;
+    ret;
+}
+""")
+extra.append("".join(so))
+
+# int8_soak: the 8-bit dot product path llama.cpp uses on Pascal (dp4a, native from sm_61).
+# 4 chains per thread, 3 dp4a (signed, unsigned, signed) and 2 mixing multiplies per step; the
+# operands of every step come from the previous results, and all results enter the checksum.
+di = ["""
+.visible .entry int8_soak(.param .u64 p_out, .param .u32 p_iters, .param .u32 p_seed)
+{
+""" + REGS + """    ld.param.u64 %rd1, [p_out];
+    ld.param.u32 %r10, [p_iters];
+    ld.param.u32 %r11, [p_seed];
+    cvta.to.global.u64 %rd1, %rd1;
+""" + GRID_PROLOGUE + """    cvt.u32.u64 %r12, %rd10;
+    mov.u32 %r14, 0;
+"""]
+for k in range(4):
+    di.append("""    mul.lo.u32 %%r%(a)d, %%r12, 0x9E3779B1;
+    add.u32 %%r%(a)d, %%r%(a)d, %(c)d;
+    xor.b32 %%r%(a)d, %%r%(a)d, %%r11;
+    mul.lo.u32 %%r%(a)d, %%r%(a)d, 0x7FEB352D;
+    mul.lo.u32 %%r%(b)d, %%r%(a)d, 0x846CA68B;
+    mov.u32 %%r%(h)d, %%r%(a)d;
+""" % {"a": 20 + k, "b": 24 + k, "h": 28 + k, "c": k * 0x01000193})
+di.append("""DI_LOOP:
+    setp.ge.u32 %p1, %r14, %r10;
+    @%p1 bra DI_DONE;
+""")
+for k in range(4):
+    di.append("    dp4a.s32.s32 %%r%d, %%r%d, %%r%d, %%r%d;\n" % (32 + k, 20 + k, 24 + k, 28 + k))
+for k in range(4):
+    di.append("    dp4a.u32.u32 %%r%d, %%r%d, %%r%d, %%r%d;\n" % (36 + k, 24 + k, 32 + k, 20 + k))
+for k in range(4):
+    di.append("    dp4a.s32.s32 %%r%d, %%r%d, %%r%d, %%r%d;\n" % (40 + k, 32 + k, 36 + k, 24 + k))
+for k in range(4):
+    di.append("""    add.u32 %%r%(t2)d, %%r%(t2)d, %%r14;
+    mul.lo.u32 %%r%(a)d, %%r%(t2)d, 0x9E3779B1;
+    shr.u32 %%r%(b)d, %%r%(a)d, 15;
+    xor.b32 %%r%(b)d, %%r%(b)d, %%r%(t3)d;
+    xor.b32 %%r%(h)d, %%r%(h)d, %%r%(t3)d;
+    xor.b32 %%r%(h)d, %%r%(h)d, %%r%(t1)d;
+    mul.lo.u32 %%r%(h)d, %%r%(h)d, 0x7FEB352D;
+""" % {"a": 20 + k, "b": 24 + k, "h": 28 + k, "t1": 32 + k, "t2": 36 + k, "t3": 40 + k})
+di.append("""    add.u32 %r14, %r14, 1;
+    bra.uni DI_LOOP;
+DI_DONE:
+""")
+for k in range(4):
+    di.append("    xor.b32 %%r%d, %%r%d, %%r%d;\n" % (28 + k, 28 + k, 20 + k))
+di.append("""    xor.b32 %r28, %r28, %r29;
+    mul.lo.u32 %r28, %r28, 0x7FEB352D;
+    xor.b32 %r28, %r28, %r30;
+    mul.lo.u32 %r28, %r28, 0x846CA68B;
+    xor.b32 %r28, %r28, %r31;
+    shl.b64 %rd12, %rd10, 2;
+    add.u64 %rd13, %rd1, %rd12;
+    st.global.u32 [%rd13], %r28;
+    ret;
+}
+""")
+extra.append("".join(di))
+
+
 # Reference values for the host self-test (independent Python model of pat() and gather).
 def ref_pat(i, mode, seed):
     lo, hi = i & 0xFFFFFFFF, (i >> 32) & 0xFFFFFFFF
@@ -494,6 +616,83 @@ def ref_gather(gtid, iters, mask):
     return acc
 
 
+def f32_bits(x):
+    import struct
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def exact_fma(a_bits, b_bits, c_bits):
+    """Correctly rounded binary32 fma on positive normal inputs, in exact rationals."""
+    from fractions import Fraction
+
+    def frac(b):
+        return Fraction((b & 0x7FFFFF) | 0x800000) * Fraction(2) ** (((b >> 23) & 0xFF) - 150)
+
+    v = frac(a_bits) * frac(b_bits) + frac(c_bits)
+    e = 0
+    while v >= Fraction(2) ** (e + 1):
+        e += 1
+    while v < Fraction(2) ** e:
+        e -= 1
+    q = v / Fraction(2) ** (e - 23)
+    n = q.numerator // q.denominator
+    r = q - n
+    if r > Fraction(1, 2) or (r == Fraction(1, 2) and n & 1):
+        n += 1
+    if n == 1 << 24:
+        n, e = n >> 1, e + 1
+    return ((e + 127) << 23) | (n & 0x7FFFFF)
+
+
+def ref_soak(gtid, iters, seed):
+    m = 0xFFFFFFFF
+    h, x = [], []
+    for k in range(4):
+        v = (((gtid * 0x9E3779B1 + k * 0x01000193) & m) ^ seed) * 0x7FEB352D & m
+        h.append(v)
+        x.append((v >> 9) | 0x3F800000)
+    for _ in range(iters):
+        for k in range(4):
+            a = exact_fma(x[k], SOAK_A, SOAK_B)
+            b = exact_fma(a, SOAK_C, x[k])
+            c = exact_fma(b, SOAK_B, a)
+            h[k] = ((h[k] ^ c) * 0x9E3779B1) & m
+            x[k] = (c & 0x7FFFFF) | 0x3F800000
+    r = ((h[0] ^ h[1]) * 0x7FEB352D) & m
+    r = ((r ^ h[2]) * 0x846CA68B) & m
+    return r ^ h[3]
+
+
+def ref_int8(gtid, iters, seed):
+    m = 0xFFFFFFFF
+
+    def by(v, i, signed):
+        b = (v >> (8 * i)) & 0xFF
+        return b - 256 if signed and b > 127 else b
+
+    def dp4a(a, b, c, signed):
+        return (c + sum(by(a, i, signed) * by(b, i, signed) for i in range(4))) & m
+
+    a, b, h = [], [], []
+    for k in range(4):
+        v = (((gtid * 0x9E3779B1 + k * 0x01000193) & m) ^ seed) * 0x7FEB352D & m
+        a.append(v)
+        b.append(v * 0x846CA68B & m)
+        h.append(v)
+    for i in range(iters):
+        for k in range(4):
+            t1 = dp4a(a[k], b[k], h[k], True)
+            t2 = dp4a(b[k], t1, a[k], False)
+            t3 = dp4a(t1, t2, b[k], True)
+            a[k] = ((t2 + i) & m) * 0x9E3779B1 & m
+            b[k] = (a[k] >> 15) ^ t3
+            h[k] = (h[k] ^ t3 ^ t1) * 0x7FEB352D & m
+    h = [h[k] ^ a[k] for k in range(4)]
+    r = ((h[0] ^ h[1]) * 0x7FEB352D) & m
+    r = ((r ^ h[2]) * 0x846CA68B) & m
+    return r ^ h[3]
+
+
 def write_vectors(path):
     rows = []
     for i in [0, 1, 31, 32, 12345, 0xFFFFFFFF, 0x100000000, 0x3_8000_0001]:
@@ -509,6 +708,14 @@ def write_vectors(path):
         f.write("\n".join(rows) + "\n};\n")
         f.write("static const struct { unsigned gtid, iters; uint64_t mask, want; } GATHER_VEC[] = {\n")
         f.write("\n".join(gr) + "\n};\n")
+        f.write("static const struct { unsigned gtid, iters; uint32_t seed, want; } SOAK_VEC[] = {\n")
+        for gtid, iters, seed in [(0, 0, 0), (0, 1, 0), (1, 7, 0x1234ABCD), (163839, 64, 5), (77, 500, 9)]:
+            f.write("    {%du, %du, 0x%08xu, 0x%08xu},\n" % (gtid, iters, seed, ref_soak(gtid, iters, seed)))
+        f.write("};\n")
+        f.write("static const struct { unsigned gtid, iters; uint32_t seed, want; } INT8_VEC[] = {\n")
+        for gtid, iters, seed in [(0, 0, 0), (0, 1, 0), (1, 7, 0x1234ABCD), (163839, 64, 5), (77, 500, 9)]:
+            f.write("    {%du, %du, 0x%08xu, 0x%08xu},\n" % (gtid, iters, seed, ref_int8(gtid, iters, seed)))
+        f.write("};\n")
 
 
 out = sys.argv[1] if len(sys.argv) > 1 else "kernels.ptx"
