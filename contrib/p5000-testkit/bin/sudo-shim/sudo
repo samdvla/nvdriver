@@ -1,0 +1,13 @@
+#!/bin/sh
+# Root-only stand-in for sudo, used by run-test.sh when it already runs as root.
+# Drops "-n" / "--" and execs the command, so the runner's timeout kills QEMU itself
+# (a real sudo between them would leave QEMU orphaned on SIGKILL).
+[ "$(id -u)" = 0 ] || { echo "sudo-shim: must run as root" >&2; exit 1; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n|--) shift ;;
+        -*) echo "sudo-shim: unsupported option $1" >&2; exit 1 ;;
+        *) break ;;
+    esac
+done
+exec "$@"

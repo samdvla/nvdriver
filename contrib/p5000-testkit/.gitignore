@@ -1,0 +1,7 @@
+modules/
+firmware/
+reports/
+target/
+kernel-open/
+guest/env.sh
+bin/busybox-static
